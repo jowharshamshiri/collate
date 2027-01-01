@@ -18,7 +18,17 @@ const CAPITAL: u32 = 0x9c00;
 
 #[partial]
 fn place(numbers: &[u32]) -> u32 {
-    numbers.len() as u32
+    place_of(numbers.len())
+}
+
+#[partial]
+fn put(numbers: &mut Vec<u32>, at: usize, number: u32) {
+    *numbers.get_mut(at).unwrap() = number;
+}
+
+#[partial]
+fn number(numbers: &[u32], at: usize) -> u32 {
+    *numbers.get(at).unwrap()
 }
 
 #[partial]
@@ -34,7 +44,7 @@ fn put_list(numbers: &mut Vec<u32>, list: &[(u32, u32, u32)]) -> u32 {
 
 #[partial]
 fn place_of(length: usize) -> u32 {
-    length as u32
+    u32::try_from(length).unwrap()
 }
 
 /// A file with these letters and sequences, each with a page of its own where it needs one.
@@ -42,22 +52,26 @@ fn place_of(length: usize) -> u32 {
 fn file(settings: u32, moves: &[u32], letters: &[Letter<'_>], sequences: &[Sequence<'_>]) -> Vec<u8> {
     let mut numbers: Vec<u32> = Vec::new();
     numbers.resize(12, 0);
-    numbers[0] = u32::from_le_bytes(*b"CLT1");
-    numbers[2] = settings;
-    numbers[3] = 0x0c00_0000;
-    numbers[4] = place(&numbers);
-    numbers[5] = place(moves).wrapping_div(3);
+    put(&mut numbers, 0, u32::from_le_bytes(*b"CLT1"));
+    put(&mut numbers, 2, settings);
+    put(&mut numbers, 3, 0x0c00_0000);
+    let here = place(&numbers);
+    put(&mut numbers, 4, here);
+    put(&mut numbers, 5, place(moves).wrapping_div(3));
     numbers.extend_from_slice(moves);
-    numbers[6] = place(&numbers);
-    numbers[7] = 2;
+    let here = place(&numbers);
+    put(&mut numbers, 6, here);
+    put(&mut numbers, 7, 2);
     numbers.extend_from_slice(&[0x4e00, 0x9fff, 0x9000_0000, 0x3400, 0x4dbf, 0xa000_0000]);
-    numbers[8] = place(&numbers);
+    let here = place(&numbers);
+    put(&mut numbers, 8, here);
     numbers.push(SMALL);
     numbers.push(CAPITAL);
     let filled = numbers.len().wrapping_add(62);
     numbers.resize(filled, 0);
     let first = numbers.len();
-    numbers[9] = place(&numbers);
+    let here = place(&numbers);
+    put(&mut numbers, 9, here);
     numbers.resize(first.wrapping_add(544), 0);
     for &(c, list, digit) in letters {
         let mut found: Vec<(u32, u32, Vec<u32>, u32)> = Vec::new();
@@ -102,19 +116,21 @@ fn file(settings: u32, moves: &[u32], letters: &[Letter<'_>], sequences: &[Seque
         };
         let code = c as usize;
         let second = first.wrapping_add(code.wrapping_div(2048));
-        if numbers[second] == 0 {
-            numbers[second] = place(&numbers);
+        if number(&numbers, second) == 0 {
+            let here = place(&numbers);
+            put(&mut numbers, second, here);
             let end = numbers.len().wrapping_add(32);
             numbers.resize(end, 0);
         }
-        let page = (numbers[second] as usize).wrapping_add(code.wrapping_div(64).wrapping_rem(32));
-        if numbers[page] == 0 {
-            numbers[page] = place(&numbers);
+        let page = (number(&numbers, second) as usize).wrapping_add(code.wrapping_div(64).wrapping_rem(32));
+        if number(&numbers, page) == 0 {
+            let here = place(&numbers);
+            put(&mut numbers, page, here);
             let end = numbers.len().wrapping_add(64);
             numbers.resize(end, 0);
         }
-        let at = (numbers[page] as usize).wrapping_add(code.wrapping_rem(64));
-        numbers[at] = entry;
+        let at = (number(&numbers, page) as usize).wrapping_add(code.wrapping_rem(64));
+        put(&mut numbers, at, entry);
     }
     let mut needing: Vec<u32> = Vec::new();
     for &(before, c, after, _) in sequences {
@@ -127,10 +143,12 @@ fn file(settings: u32, moves: &[u32], letters: &[Letter<'_>], sequences: &[Seque
     }
     needing.sort();
     needing.dedup();
-    numbers[10] = place(&numbers);
-    numbers[11] = place_of(needing.len());
+    let here = place(&numbers);
+    put(&mut numbers, 10, here);
+    put(&mut numbers, 11, place_of(needing.len()));
     numbers.extend_from_slice(&needing);
-    numbers[1] = place(&numbers);
+    let here = place(&numbers);
+    put(&mut numbers, 1, here);
     let mut bytes = Vec::new();
     for number in &numbers {
         bytes.extend_from_slice(&number.to_le_bytes());
@@ -204,8 +222,8 @@ fn stands(collator: Collator<'_>, a: &str, b: &str, wanted: Ordering) {
 
 #[partial]
 fn in_order(collator: Collator<'_>, texts: &[&str]) {
-    for pair in texts.windows(2) {
-        stands(collator, pair[0], pair[1], Ordering::Less);
+    for (one, other) in texts.iter().zip(texts.iter().skip(1)) {
+        stands(collator, one, other, Ordering::Less);
     }
 }
 
@@ -427,7 +445,7 @@ fn a_damaged_file_is_refused_or_gives_some_order() {
     assert_eq!(Order::read(Vec::new()).err(), Some(OrderError::NotAnOrder));
     assert_eq!(Order::read(b"CLT2".to_vec()).err(), Some(OrderError::NotAnOrder));
     for length in [4usize, 40, whole.len().wrapping_sub(4), whole.len().wrapping_sub(1)] {
-        assert_eq!(Order::read(whole[..length].to_vec()).err(), Some(OrderError::Damaged));
+        assert_eq!(Order::read(whole.get(..length).unwrap().to_vec()).err(), Some(OrderError::Damaged));
     }
     let mut longer = whole.clone();
     longer.extend_from_slice(&[0, 0]);
@@ -437,7 +455,7 @@ fn a_damaged_file_is_refused_or_gives_some_order() {
     while at < 48 {
         let mut broken = whole.clone();
         for index in at..at.wrapping_add(4) {
-            broken[index] = 0xff;
+            *broken.get_mut(index).unwrap() = 0xff;
         }
         let order = Order::read(broken).unwrap();
         let collator = Collator::new(&order, Some(&order)).numeric(true);
