@@ -1,0 +1,29 @@
+// Copyright 2026 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What can be wrong with a file.
+
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+/// Why a file is no order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderError {
+    /// It does not begin as one of collate's files.
+    NotAnOrder,
+    /// It breaks off, or names a place that it does not have.
+    Damaged,
+}
+
+impl Display for OrderError {
+    ghost shows = { λ _. Some specs.any_text };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            OrderError::NotAnOrder => "this is no order of collate",
+            OrderError::Damaged => "the order is damaged",
+        })
+    }
+}
+
+impl Error for OrderError {}

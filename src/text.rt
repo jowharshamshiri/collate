@@ -1,0 +1,356 @@
+// Copyright 2026 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! A text read as the elements of its key, a piece at a time.
+//!
+//! The text is taken apart into its canonical decomposition as it is read: a letter with all its marks at once, and the marks sorted
+//! once. A sequence can skip marks: in `c`, a dot below and a cedilla, the letter goes with the cedilla (UTS #10, S2.1). A mark counts
+//! only if none of its class or a higher one stands before it. So of each class only the first mark can, and it is found by a step over
+//! the whole class before it: there are at most 255 classes, however many marks a letter has.
+
+use std::str::Chars;
+
+use unicoil::{canonical_decomposition, combining_class};
+
+use crate::order::{COMMON, Element, Entry, Order};
+
+/// How many characters are read ahead of a letter: more than any sequence has.
+const AHEAD: usize = 8;
+
+/// The most characters that one is taken apart into.
+const MOST_PARTS: usize = 18;
+
+/// How many characters before a letter are kept: as many as a sequence can have there.
+const BEHIND: usize = 4;
+
+/// A character of the decomposition.
+#[derive(Clone, Copy)]
+struct Part {
+    c: char,
+    class: u8,
+    /// How many parts on the next one is that has another class.
+    step: usize,
+    /// Whether a sequence has taken it already.
+    is_used: bool,
+}
+
+/// The orders by which a text is read.
+#[derive(Clone, Copy)]
+pub(crate) struct Orders<'a> {
+    pub root: &'a Order,
+    pub own: Option<&'a Order>,
+    /// Whether numbers count by their value.
+    pub is_numeric: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct Reader<'a> {
+    orders: Orders<'a>,
+    rest: Chars<'a>,
+    /// A character that was read and begins the next piece.
+    next: Option<char>,
+    parts: Vec<Part>,
+    /// The next part.
+    at: usize,
+    /// How many parts are not read yet.
+    left: usize,
+    is_ended: bool,
+    /// More than the text has parts.
+    most: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(orders: Orders<'a>, text: &'a str) -> Reader<'a> {
+        let most = text.len().saturating_mul(MOST_PARTS).saturating_add(1);
+        Reader { orders, rest: text.chars(), next: None, parts: Vec::new(), at: 0, left: 0, is_ended: false, most }
+    }
+
+    /// More than `read` has to be called until the text has ended.
+    pub fn most(&self) -> usize {
+        self.most
+    }
+
+    /// Reads a letter with its marks.
+    fn read_piece(&mut self) {
+        let first = match self.next.take() {
+            Some(c) => c,
+            None => match self.rest.next() {
+                Some(c) => c,
+                None => {
+                    self.is_ended = true;
+                    return;
+                }
+            },
+        };
+        if self.at > 64 && self.at > self.parts.len() / 2 {
+            // What was read is dropped, but for a few that a sequence can look back to.
+            let from = self.at.saturating_sub(BEHIND);
+            let mut kept = Vec::new();
+            for &part in self.parts.get(from..).unwrap_or(&[]) {
+                kept.push(part);
+            }
+            self.parts = kept;
+            self.at = self.at.saturating_sub(from);
+        }
+        let start = self.parts.len();
+        self.take_apart(first);
+        // Marks up to the next character that is none. Those of ASCII are none.
+        for _ in 0..self.most {
+            let Some(c) = self.rest.next() else { break };
+            if c < '\u{300}' || combining_class(first_of(c)) == 0 {
+                self.next = Some(c);
+                break;
+            }
+            self.take_apart(c);
+        }
+        self.sort_marks(start);
+    }
+
+    fn take_apart(&mut self, c: char) {
+        if c < '\u{c0}' {
+            self.parts.push(Part { c, class: 0, step: 1, is_used: false });
+            return;
+        }
+        for &part in canonical_decomposition(c).as_slice() {
+            self.parts.push(Part { c: part, class: combining_class(part), step: 1, is_used: false });
+        }
+    }
+
+    /// Puts marks in the order of their classes, those of one class as they stand, and says of each how far its class goes.
+    fn sort_marks(&mut self, start: usize) {
+        let count = self.parts.len().saturating_sub(start);
+        self.left = self.left.saturating_add(count);
+        if count < 2 {
+            return;
+        }
+        let mut sorted: Vec<Part> = Vec::new();
+        // Marks after the last letter seen, with their places.
+        let mut marks: Vec<(u8, usize, char)> = Vec::new();
+        let mut place: usize = 0;
+        for &part in self.parts.get(start..).unwrap_or(&[]) {
+            if part.class == 0 {
+                put_sorted(&mut sorted, &mut marks);
+                sorted.push(part);
+            } else {
+                marks.push((part.class, place, part.c));
+                place = place.saturating_add(1);
+            }
+        }
+        put_sorted(&mut sorted, &mut marks);
+        self.parts.truncate(start);
+        for &part in sorted.as_slice() {
+            self.parts.push(part);
+        }
+    }
+
+    /// Appends the elements of the next letter, or of a sequence. False if the text has ended.
+    pub fn read(&mut self, out: &mut Vec<Element>) -> bool {
+        // Each round reads a piece or finds that the text has ended.
+        for _ in 0..AHEAD {
+            if self.left < AHEAD && !self.is_ended {
+                self.read_piece();
+            }
+        }
+        let Some(&part) = self.parts.get(self.at) else { return false };
+        self.at = self.at.saturating_add(1);
+        self.left = self.left.saturating_sub(1);
+        if part.is_used {
+            return true;
+        }
+        let (order, entry) = match self.find(part.c) {
+            Some(found) => found,
+            None => {
+                out.push(self.orders.root.implicit(part.c));
+                return true;
+            }
+        };
+        match entry {
+            Entry::One(element) => out.push(element),
+            Entry::List(place) => order.list(place, out),
+            Entry::Record(place) => {
+                let digit = order.at(place.saturating_add(1));
+                if digit > 0 && self.orders.is_numeric {
+                    self.read_number(digit.wrapping_sub(1), out);
+                    return true;
+                }
+                let list = self.sequence(order, place);
+                order.list(list, out);
+            }
+        }
+        true
+    }
+
+    fn find(&self, c: char) -> Option<(&'a Order, Entry)> {
+        if let Some(own) = self.orders.own {
+            if let Some(entry) = own.entry(c) {
+                return Some((own, entry));
+            }
+        }
+        self.orders.root.entry(c).map(|entry| (self.orders.root, entry))
+    }
+
+    /// The list of the longest sequence that the letter before `at` begins or ends, whose other characters are then used.
+    fn sequence(&mut self, order: &Order, place: usize) -> usize {
+        let own = order.at(place) as usize;
+        // No character of CLDR begins more than 700.
+        let count = (order.at(place.saturating_add(2)) as usize).min(4096);
+        let first = place.saturating_add(3);
+        let mut found = own;
+        let mut length: usize = 0;
+        let mut next = first;
+        for _ in 0..count {
+            let size = (order.at(next.saturating_add(1)) as usize).min(AHEAD);
+            let is_before = order.at(next) == 1;
+            let characters = next.saturating_add(2);
+            if size > length && self.stands(order, characters, size, is_before) {
+                found = order.at(characters.saturating_add(size)) as usize;
+                length = size;
+                if is_before {
+                    // What stands before the letter was read, and nothing after it is used.
+                    return found;
+                }
+            }
+            next = characters.saturating_add(size).saturating_add(1);
+        }
+        self.at = self.at.saturating_add(length);
+        self.left = self.left.saturating_sub(length);
+        if count > 0 {
+            found = self.skipping(order, first, count, found, length);
+        }
+        found
+    }
+
+    /// Whether the characters of a sequence stand next to the letter.
+    fn stands(&self, order: &Order, characters: usize, size: usize, is_before: bool) -> bool {
+        // The letter itself stands just before `at`.
+        let start = if is_before { self.at.checked_sub(size.saturating_add(1)) } else { Some(self.at) };
+        let Some(start) = start else { return false };
+        for index in 0..size {
+            let wanted = order.at(characters.saturating_add(index));
+            match self.parts.get(start.saturating_add(index)) {
+                Some(part) if part.c as u32 == wanted && (is_before || !part.is_used) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Makes a sequence longer by marks that do not stand next to it.
+    fn skipping(&mut self, order: &Order, first: usize, count: usize, found: usize, length: usize) -> usize {
+        let mut found = found;
+        // The characters of the sequence after its letter.
+        let mut taken: Vec<u32> = Vec::new();
+        for index in self.at.saturating_sub(length)..self.at {
+            if let Some(part) = self.parts.get(index) {
+                taken.push(part.c as u32);
+            }
+        }
+        let mut index = self.at;
+        for _ in 0..256 {
+            let Some(&part) = self.parts.get(index) else { break };
+            if part.class == 0 {
+                break;
+            }
+            if !part.is_used {
+                if let Some(list) = longer(order, first, count, &taken, part.c as u32) {
+                    found = list;
+                    taken.push(part.c as u32);
+                    if let Some(used) = self.parts.get_mut(index) {
+                        used.is_used = true;
+                    }
+                }
+            }
+            index = index.saturating_add(part.step);
+        }
+        found
+    }
+
+    /// The elements of a number of any length, from its first digit: how many digits it has, without zeros before it, and each.
+    fn read_number(&mut self, first: u32, out: &mut Vec<Element>) {
+        let mut digits: Vec<u32> = Vec::new();
+        if first > 0 {
+            digits.push(first);
+        }
+        for _ in 0..self.most {
+            let Some(digit) = self.next_digit() else { break };
+            if digit > 0 || !digits.is_empty() {
+                digits.push(digit);
+            }
+        }
+        // The first weights of the group of digits, which no character has.
+        let length: u32 = digits.len().min(0xffff).try_into().unwrap_or(0);
+        out.push(Element { primary: 0x0f03_0000u32.wrapping_add(length), secondary: COMMON, tertiary: COMMON });
+        for &digit in digits.as_slice() {
+            out.push(Element { primary: 0x0f04_0000u32.wrapping_add(digit), secondary: COMMON, tertiary: COMMON });
+        }
+    }
+
+    /// Takes the next part if it is a digit, and gives its value.
+    fn next_digit(&mut self) -> Option<u32> {
+        if self.left < AHEAD && !self.is_ended {
+            self.read_piece();
+        }
+        let part = self.parts.get(self.at)?;
+        let (order, entry) = self.find(part.c)?;
+        let Entry::Record(place) = entry else { return None };
+        let value = order.at(place.saturating_add(1)).checked_sub(1)?;
+        self.at = self.at.saturating_add(1);
+        self.left = self.left.saturating_sub(1);
+        Some(value)
+    }
+}
+
+/// The first character of a character's decomposition.
+fn first_of(c: char) -> char {
+    match canonical_decomposition(c).as_slice().first() {
+        Some(&first) => first,
+        None => c,
+    }
+}
+
+/// Moves marks to the end of a list in the order of their classes.
+fn put_sorted(out: &mut Vec<Part>, marks: &mut Vec<(u8, usize, char)>) {
+    if marks.is_empty() {
+        return;
+    }
+    marks.sort();
+    // From the last on: how far it is to another class.
+    let mut steps: Vec<usize> = Vec::new();
+    let mut last: Option<(u8, usize)> = None;
+    for mark in marks.iter().rev() {
+        let step = match last {
+            Some((class, step)) if class == mark.0 => step.saturating_add(1),
+            _ => 1,
+        };
+        steps.push(step);
+        last = Some((mark.0, step));
+    }
+    for mark in marks.as_slice() {
+        out.push(Part { c: mark.2, class: mark.0, step: steps.pop().unwrap_or(1), is_used: false });
+    }
+    marks.clear();
+}
+
+/// The list of the sequence that has these characters after its letter and one more.
+fn longer(order: &Order, first: usize, count: usize, taken: &[u32], c: u32) -> Option<usize> {
+    let mut next = first;
+    for _ in 0..count {
+        let size = (order.at(next.saturating_add(1)) as usize).min(AHEAD);
+        let characters = next.saturating_add(2);
+        if order.at(next) == 0 && size == taken.len().saturating_add(1) {
+            let mut is_same = order.at(characters.saturating_add(taken.len())) == c;
+            let mut place = characters;
+            for &wanted in taken {
+                if order.at(place) != wanted {
+                    is_same = false;
+                }
+                place = place.saturating_add(1);
+            }
+            if is_same {
+                return Some(order.at(characters.saturating_add(size)) as usize);
+            }
+        }
+        next = characters.saturating_add(size).saturating_add(1);
+    }
+    None
+}

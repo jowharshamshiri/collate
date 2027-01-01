@@ -1,0 +1,272 @@
+// Copyright 2026 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Comparing two texts.
+
+use std::cmp::Ordering;
+
+use crate::order::{Element, MOST_ELEMENTS, Order};
+use crate::text::{Orders, Reader};
+
+/// Which differences between texts count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Strength {
+    /// Base letters: `a` and `b` differ, and `a`, `á` and `A` are equal.
+    Base,
+    /// Accents too: `a` and `á` differ, and `a` and `A` are equal.
+    Accent,
+    /// Every one: `a` and `A` differ.
+    Form,
+}
+
+/// Which of two texts stands first that differ in case alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseFirst {
+    /// As the order of the forms has it: small letters, in every language that does not say otherwise.
+    Off,
+    Lower,
+    Upper,
+}
+
+/// Compares texts as a language does.
+#[derive(Clone, Copy)]
+pub struct Collator<'a> {
+    orders: Orders<'a>,
+    strength: Strength,
+    /// Whether case counts before the other forms of a letter, and without them.
+    has_case_level: bool,
+    case_first: CaseFirst,
+    is_backwards: bool,
+    ignores_punctuation: bool,
+    last_variable: u32,
+    moves: bool,
+}
+
+impl<'a> Collator<'a> {
+    /// With the order of the root, and that of a language if it has its own. Everything counts, and the rest is as the language does.
+    pub fn new(root: &'a Order, own: Option<&'a Order>) -> Collator<'a> {
+        let settings = match own {
+            Some(own) => own.settings(),
+            None => root.settings(),
+        };
+        Collator {
+            orders: Orders { root, own, is_numeric: false },
+            strength: Strength::Form,
+            has_case_level: false,
+            case_first: if settings & 2 != 0 { CaseFirst::Upper } else if settings & 4 != 0 { CaseFirst::Lower } else { CaseFirst::Off },
+            is_backwards: settings & 1 != 0,
+            ignores_punctuation: settings & 8 != 0,
+            last_variable: root.last_variable(),
+            moves: own.map_or(false, |own| own.moves()),
+        }
+    }
+
+    pub fn strength(mut self, strength: Strength) -> Collator<'a> {
+        self.strength = strength;
+        self
+    }
+
+    /// Whether case counts even if the strength does not reach it: with `Strength::Base`, `a` and `A` differ and `a` and `á` are equal.
+    pub fn case_level(mut self, has_case_level: bool) -> Collator<'a> {
+        self.has_case_level = has_case_level;
+        self
+    }
+
+    pub fn case_first(mut self, case_first: CaseFirst) -> Collator<'a> {
+        self.case_first = case_first;
+        self
+    }
+
+    /// Whether numbers count by their value: `2` before `10`.
+    pub fn numeric(mut self, is_numeric: bool) -> Collator<'a> {
+        self.orders.is_numeric = is_numeric;
+        self
+    }
+
+    /// Whether spaces and punctuation are as if they were not there.
+    pub fn ignore_punctuation(mut self, ignores_punctuation: bool) -> Collator<'a> {
+        self.ignores_punctuation = ignores_punctuation;
+        self
+    }
+
+    /// What the case of capitals first is, as the language or the program has it.
+    pub fn is_case_first(&self) -> CaseFirst {
+        self.case_first
+    }
+
+    /// Whether punctuation is ignored, as the language or the program has it.
+    pub fn is_ignoring_punctuation(&self) -> bool {
+        self.ignores_punctuation
+    }
+
+    /// Which text stands first. The texts are read side by side, and no farther than the first base letter that differs.
+    pub fn compare(&self, a: &str, b: &str) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        let mut left = Side::new(*self, a);
+        let mut right = Side::new(*self, b);
+        for _ in 0..left.most_bases() {
+            let (one, other) = (left.next_base(), right.next_base());
+            if one != other {
+                return one.cmp(&other);
+            }
+            if one == 0 {
+                break;
+            }
+        }
+        self.compare_rest(&left.elements, &right.elements)
+    }
+
+    /// What is left once the base letters are the same.
+    fn compare_rest(&self, a: &[Element], b: &[Element]) -> Ordering {
+        if self.strength >= Strength::Accent {
+            let order = accents(a, self.is_backwards).cmp(&accents(b, self.is_backwards));
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        if self.has_case_level {
+            let order = self.cases(a).cmp(&self.cases(b));
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        if self.strength >= Strength::Form { self.forms(a).cmp(&self.forms(b)) } else { Ordering::Equal }
+    }
+
+    /// The case of each element that has a base letter, or an accent if accents count.
+    fn cases(&self, elements: &[Element]) -> Vec<u16> {
+        let mut out = Vec::new();
+        for element in elements {
+            if element.primary != 0 || (self.strength >= Strength::Accent && element.secondary != 0) {
+                let case = element.tertiary / 0x4000;
+                out.push(if self.case_first == CaseFirst::Upper { 3u16.wrapping_sub(case) } else { case.wrapping_add(1) });
+            }
+        }
+        out
+    }
+
+    fn forms(&self, elements: &[Element]) -> Vec<u16> {
+        let mut out = Vec::new();
+        for element in elements {
+            if element.tertiary == 0 {
+                continue;
+            }
+            out.push(match self.case_first {
+                CaseFirst::Off => element.tertiary % 0x4000,
+                CaseFirst::Lower => element.tertiary,
+                // An element that is a form alone stays behind those with letters and accents.
+                CaseFirst::Upper if element.primary == 0 && element.secondary == 0 => element.tertiary.wrapping_add(0x4000),
+                CaseFirst::Upper => element.tertiary ^ 0xc000,
+            });
+        }
+        out
+    }
+
+    /// A key of bytes: two texts stand as their keys do. It pays for a text that is compared many times.
+    pub fn sort_key(&self, text: &str) -> Vec<u8> {
+        let mut side = Side::new(*self, text);
+        let mut out: Vec<u8> = Vec::new();
+        for _ in 0..side.most_bases() {
+            let base = side.next_base();
+            out.extend_from_slice(&base.to_be_bytes());
+            if base == 0 {
+                break;
+            }
+        }
+        if self.strength >= Strength::Accent {
+            push_weights(&mut out, &accents(&side.elements, self.is_backwards));
+        }
+        if self.has_case_level {
+            push_weights(&mut out, &self.cases(&side.elements));
+        }
+        if self.strength >= Strength::Form {
+            push_weights(&mut out, &self.forms(&side.elements));
+        }
+        out
+    }
+}
+
+fn push_weights(out: &mut Vec<u8>, weights: &[u16]) {
+    for weight in weights {
+        out.extend_from_slice(&weight.to_be_bytes());
+    }
+    out.extend_from_slice(&[0, 0]);
+}
+
+fn accents(elements: &[Element], is_backwards: bool) -> Vec<u16> {
+    let mut out = Vec::new();
+    for element in elements {
+        if element.secondary != 0 {
+            out.push(element.secondary);
+        }
+    }
+    if is_backwards {
+        out.reverse();
+    }
+    out
+}
+
+/// One of the two texts.
+#[derive(Drop)]
+struct Side<'a> {
+    collator: Collator<'a>,
+    reader: Reader<'a>,
+    /// What was read and counts.
+    elements: Vec<Element>,
+    /// The first of these whose base letter was not given yet.
+    at: usize,
+    /// Whether the last base letter was punctuation that is ignored: then so are the marks after it.
+    is_ignoring: bool,
+}
+
+impl<'a> Side<'a> {
+    fn new(collator: Collator<'a>, text: &'a str) -> Side<'a> {
+        Side { collator, reader: Reader::new(collator.orders, text), elements: Vec::new(), at: 0, is_ignoring: false }
+    }
+
+    /// More than the text has base letters: no part of a text has more elements than a list.
+    fn most_bases(&self) -> usize {
+        self.reader.most().saturating_mul(MOST_ELEMENTS)
+    }
+
+    /// The weight of the next base letter, or 0 at the end.
+    fn next_base(&mut self) -> u32 {
+        for _ in 0..self.reader.most() {
+            for index in self.at..self.elements.len() {
+                let base = self.elements.get(index).map_or(0, |element| element.primary);
+                self.at = index.saturating_add(1);
+                if base != 0 {
+                    return base;
+                }
+            }
+            let mut read = Vec::new();
+            if !self.reader.read(&mut read) {
+                return 0;
+            }
+            for &element in read.as_slice() {
+                self.add(element);
+            }
+        }
+        0
+    }
+
+    fn add(&mut self, element: Element) {
+        let mut element = element;
+        if self.collator.ignores_punctuation {
+            if element.primary != 0 {
+                self.is_ignoring = element.primary <= self.collator.last_variable;
+            }
+            if self.is_ignoring {
+                return;
+            }
+        }
+        if self.collator.moves && element.primary != 0 {
+            if let Some(own) = self.collator.orders.own {
+                element.primary = own.moved(element.primary);
+            }
+        }
+        self.elements.push(element);
+    }
+}

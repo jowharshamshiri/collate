@@ -1,0 +1,12 @@
+schema = 1
+name = "collate"
+kind = "lib"
+version = "{{ project.version }}"
+toolchain = "0.33.440"
+const-eval = true
+description = "Sorting texts as a language does: the Unicode Collation Algorithm with the orders of Unicode CLDR, by base letters, accents and case, and with numbers by their value"
+homepage = "https://github.com/jowharshamshiri/collate"
+license = "Apache-2.0"
+
+[dependencies]
+unicoil = "0.4.69"

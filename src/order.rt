@@ -1,0 +1,165 @@
+// Copyright 2026 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The file of an order, and what it says of a character.
+//!
+//! Everything in it is a number of 4 bytes, the lowest first, and places are counted in such numbers.
+//!
+//! | Place | What stands there |
+//! |---|---|
+//! | 0 | `CLT1` |
+//! | 1 | How many numbers the file has |
+//! | 2 | Settings: 1 accents from the end, 2 capitals first, 4 small letters first, 8 punctuation ignored |
+//! | 3 | The last primary weight of punctuation, or 0 if the order does not say it |
+//! | 4, 5 | Where the ranges of scripts are that stand in another order, and how many |
+//! | 6, 7 | Where the ranges of Han characters are, and how many |
+//! | 8 | Where the tertiary weights are that a short entry names, 64 |
+//! | 9 | Where the first index is, of 544 numbers |
+//!
+//! An entry of a character is found by three steps: by its number over 2,048 a second index, in that by its number over 64 a page,
+//! and its entry in that. 0 says, at each step, that the order says nothing of the character. The lowest 2 bits of an entry are:
+//!
+//! | | The rest |
+//! |---|---|
+//! | 1 | One element: 6 bits that name its tertiary weight, and the highest 24 of its primary. The secondary is the common one |
+//! | 0 | The place of a list: how many elements, and each in two numbers, the primary weight, and the secondary and tertiary of 16 bits |
+//! | 2 | The place of a record: the place of the list, the value of a digit and 1, or 0, how many sequences begin or end with the character, and these |
+//!
+//! A sequence is: 1 if its characters stand before the character and 0 if after, how many they are, each, and the place of its list. The
+//! longest stand first.
+
+use crate::error::OrderError;
+
+const MAGIC: u32 = u32::from_le_bytes(*b"CLT1");
+
+/// The secondary weight of a letter without an accent.
+pub(crate) const COMMON: u16 = 0x0500;
+
+/// The most elements of a list. No list of CLDR has more than 30.
+pub(crate) const MOST_ELEMENTS: usize = 64;
+
+/// An element of a text's key: the weight of its base letter, its accent and its case or form. One that is 0 says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Element {
+    pub primary: u32,
+    pub secondary: u16,
+    /// The highest 2 bits are the case: 0 small, 1 mixed, 2 capital.
+    pub tertiary: u16,
+}
+
+/// An order: that of the root, or what a language has otherwise.
+#[derive(Drop)]
+pub struct Order {
+    bytes: Vec<u8>,
+}
+
+/// What an order says of a character.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    One(Element),
+    /// The place of a list.
+    List(usize),
+    /// The place of a record.
+    Record(usize),
+}
+
+impl Order {
+    /// Reads a file.
+    pub fn read(bytes: Vec<u8>) -> Result<Order, OrderError> {
+        let order = Order { bytes };
+        if order.at(0) != MAGIC {
+            return Err(OrderError::NotAnOrder);
+        }
+        if order.bytes.len() % 4 != 0 || order.at(1) as usize != order.bytes.len() / 4 {
+            return Err(OrderError::Damaged);
+        }
+        Ok(order)
+    }
+
+    /// The number at a place, or 0 if the file ends before it.
+    pub(crate) fn at(&self, place: usize) -> u32 {
+        let first = place.saturating_mul(4);
+        match self.bytes.get(first..first.saturating_add(4)) {
+            Some(&[a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn settings(&self) -> u32 {
+        self.at(2)
+    }
+
+    pub(crate) fn last_variable(&self) -> u32 {
+        self.at(3)
+    }
+
+    pub(crate) fn entry(&self, c: char) -> Option<Entry> {
+        let code = c as usize;
+        let second = self.at((self.at(9) as usize).saturating_add(code / 2048)) as usize;
+        if second == 0 {
+            return None;
+        }
+        let page = self.at(second.saturating_add(code / 64 % 32)) as usize;
+        if page == 0 {
+            return None;
+        }
+        let entry = self.at(page.saturating_add(code % 64));
+        let place = (entry / 4) as usize;
+        match entry % 4 {
+            0 if entry == 0 => None,
+            0 => Some(Entry::List(place)),
+            1 => {
+                let tertiary = self.at((self.at(8) as usize).saturating_add(place % 64));
+                Some(Entry::One(Element { primary: entry & 0xffff_ff00, secondary: COMMON, tertiary: low(tertiary) }))
+            }
+            _ => Some(Entry::Record(place)),
+        }
+    }
+
+    /// Appends the elements of a list.
+    pub(crate) fn list(&self, place: usize, out: &mut Vec<Element>) {
+        for index in 0..(self.at(place) as usize).min(MOST_ELEMENTS) {
+            let first = place.saturating_add(1).saturating_add(index.saturating_mul(2));
+            let weights = self.at(first.saturating_add(1));
+            out.push(Element { primary: self.at(first), secondary: low(weights / 0x1_0000), tertiary: low(weights) });
+        }
+    }
+
+    /// The primary weight where the scripts of the order put it.
+    pub(crate) fn moved(&self, primary: u32) -> u32 {
+        let first = self.at(4) as usize;
+        // There are fewer than 200 scripts.
+        for index in 0..(self.at(5) as usize).min(256) {
+            let range = first.saturating_add(index.saturating_mul(3));
+            let (from, to) = (self.at(range), self.at(range.saturating_add(1)));
+            if from <= primary && primary <= to {
+                return primary.wrapping_sub(from).wrapping_add(self.at(range.saturating_add(2)));
+            }
+        }
+        primary
+    }
+
+    pub(crate) fn moves(&self) -> bool {
+        self.at(5) > 0
+    }
+
+    /// The element of a character that the order does not name. Han characters stand by their numbers, those of the first block
+    /// before the others, and what is no character after them all.
+    pub(crate) fn implicit(&self, c: char) -> Element {
+        let code = c as u32;
+        let first = self.at(6) as usize;
+        let mut start: u32 = 0xe400_0000;
+        for index in 0..(self.at(7) as usize).min(256) {
+            let range = first.saturating_add(index.saturating_mul(3));
+            if self.at(range) <= code && code <= self.at(range.saturating_add(1)) {
+                start = self.at(range.saturating_add(2));
+                break;
+            }
+        }
+        Element { primary: start.wrapping_add(code.wrapping_mul(16)), secondary: COMMON, tertiary: COMMON }
+    }
+}
+
+fn low(value: u32) -> u16 {
+    (value % 0x1_0000) as u16
+}
