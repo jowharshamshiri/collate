@@ -13,3 +13,4 @@ local_path_override(
     module_name = "can.collate",
     path = "..",
 )
+bazel_dep(name = "can.unicoil", version = "0.4.69", repo_name = "unicoil")

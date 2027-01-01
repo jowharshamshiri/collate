@@ -1,0 +1,170 @@
+// Copyright 2027 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Places in an order, into which others can be put: between any two there is room.
+//!
+//! A place of a base letter is a weight of the root and how many of a language's letters after it. In it there are places for accents,
+//! and in each of those for forms, in the same way. What a rule puts after a place stands directly after it, before all that stood
+//! there.
+
+use crate::root::{COMMON, Weights};
+use std::collections::{BTreeMap, HashMap};
+
+/// A place among others: that of the root before it, or one that was put in, by its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Place {
+    Root(u32),
+    New(usize),
+}
+
+/// An element whose weights are places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Element {
+    pub primary: Place,
+    pub secondary: Place,
+    pub tertiary: Place,
+    pub case: u16,
+}
+
+const NONE: Place = Place::Root(0);
+
+impl Element {
+    pub fn of(weights: Weights) -> Element {
+        Element {
+            primary: Place::Root(weights.primary),
+            secondary: Place::Root(weights.secondary as u32),
+            tertiary: Place::Root(weights.tertiary as u32),
+            case: weights.case,
+        }
+    }
+
+    /// 1 for a base letter, 2 for an accent, 3 for a form, 4 for nothing.
+    pub fn strength(&self) -> u8 {
+        if self.primary != NONE { 1 } else if self.secondary != NONE { 2 } else if self.tertiary != NONE { 3 } else { 4 }
+    }
+}
+
+/// The places that were put after one of the root, by their numbers, in order.
+type After = BTreeMap<u32, Vec<usize>>;
+
+/// Where a place among accents or forms belongs: to a base letter, and for forms to an accent too.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Level {
+    primary: Place,
+    secondary: Option<Place>,
+}
+
+pub struct Places {
+    /// Every weight of the root, in order, for base letters, accents and forms.
+    roots: [Vec<u32>; 3],
+    primaries: After,
+    below: HashMap<Level, After>,
+    /// Of each place that was put in, after which of the root.
+    homes: Vec<u32>,
+}
+
+impl Places {
+    pub fn new(mut primaries: Vec<u32>, mut secondaries: Vec<u32>, mut tertiaries: Vec<u32>) -> Places {
+        // An accent and a form can be put before the common one, where the root may have none.
+        secondaries.push(0x0200);
+        tertiaries.push(0x0200);
+        for list in [&mut primaries, &mut secondaries, &mut tertiaries] {
+            list.sort();
+            list.dedup();
+        }
+        Places { roots: [primaries, secondaries, tertiaries], primaries: After::new(), below: HashMap::new(), homes: Vec::new() }
+    }
+
+    fn after(&mut self, element: &Element, strength: u8) -> &mut After {
+        match strength {
+            1 => &mut self.primaries,
+            2 => self.below.entry(Level { primary: element.primary, secondary: None }).or_insert(After::new()),
+            _ => self.below.entry(Level { primary: element.primary, secondary: Some(element.secondary) }).or_insert(After::new()),
+        }
+    }
+
+    fn part(element: &Element, strength: u8) -> Place {
+        match strength {
+            1 => element.primary,
+            2 => element.secondary,
+            _ => element.tertiary,
+        }
+    }
+
+    /// An element directly after another, which differs from it with this strength.
+    pub fn put(&mut self, element: &Element, strength: u8) -> Element {
+        let number = self.homes.len();
+        let (home, index) = match Places::part(element, strength) {
+            Place::Root(weight) => (weight, 0),
+            Place::New(before) => {
+                let home = self.homes[before];
+                let list = &self.after(element, strength)[&home];
+                (home, list.iter().rposition(|&other| other == before).expect("its own place") + 1)
+            }
+        };
+        self.after(element, strength).entry(home).or_insert(Vec::new()).insert(index, number);
+        self.homes.push(home);
+        let new = Place::New(number);
+        let common = Place::Root(COMMON as u32);
+        match strength {
+            1 => Element { primary: new, secondary: common, tertiary: common, case: 0 },
+            2 => Element { secondary: new, tertiary: common, ..*element },
+            _ => Element { tertiary: new, ..*element },
+        }
+    }
+
+    /// The element directly before another with this strength: after it, what is put comes before the other.
+    pub fn before(&mut self, element: &Element, strength: u8) -> Element {
+        let previous = match Places::part(element, strength) {
+            Place::Root(weight) => {
+                let roots = &self.roots[strength as usize - 1];
+                let weight = *roots[..roots.binary_search(&weight).expect("a weight of the root")].last().expect("one before it");
+                match self.after(element, strength).get(&weight).and_then(|list| list.last()) {
+                    Some(&last) => Place::New(last),
+                    None => Place::Root(weight),
+                }
+            }
+            Place::New(number) => {
+                let home = self.homes[number];
+                let list = &self.after(element, strength)[&home];
+                match list.iter().position(|&other| other == number).expect("its own place") {
+                    0 => Place::Root(home),
+                    index => Place::New(list[index - 1]),
+                }
+            }
+        };
+        let common = Place::Root(COMMON as u32);
+        match strength {
+            1 => Element { primary: previous, secondary: common, tertiary: common, case: 0 },
+            2 => Element { secondary: previous, tertiary: common, ..*element },
+            _ => Element { tertiary: previous, ..*element },
+        }
+    }
+
+    /// The weight of each place that was put in, spread evenly between those of the root around it.
+    fn spread(&self, strength: u8, after: &After, weights: &mut HashMap<usize, u32>) {
+        let roots = &self.roots[strength as usize - 1];
+        let end = [u32::MAX, 0xffff, 0x3fff][strength as usize - 1];
+        for (&home, list) in after {
+            let next = match roots.binary_search(&home) {
+                Ok(index) => roots.get(index + 1).copied().unwrap_or(end),
+                Err(_) => panic!("{home:x} is no weight of the root"),
+            };
+            let step = (next - home) / (list.len() as u32 + 1);
+            assert!(step > 0, "no room for {} after {home:x}", list.len());
+            for (index, &number) in list.iter().enumerate() {
+                weights.insert(number, home + step * (index as u32 + 1));
+            }
+        }
+    }
+
+    /// The weight of every place that was put in, once all rules are read.
+    pub fn weights(&self) -> HashMap<usize, u32> {
+        let mut weights = HashMap::new();
+        self.spread(1, &self.primaries, &mut weights);
+        for (level, after) in &self.below {
+            self.spread(if level.secondary.is_none() { 2 } else { 3 }, after, &mut weights);
+        }
+        weights
+    }
+}

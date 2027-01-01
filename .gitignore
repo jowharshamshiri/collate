@@ -3,3 +3,6 @@ bazel-*
 MODULE.bazel.lock
 .rack/
 rack.lock
+tools/.cans/
+# CLDR's files, which conformance/fetch.sh puts there, and what make/ writes.
+conformance/data/

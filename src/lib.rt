@@ -1,4 +1,4 @@
-// Copyright 2026 The collate contributors
+// Copyright 2027 The collate contributors
 // SPDX-License-Identifier: Apache-2.0
 
 //! Sorting texts as a language does: the Unicode Collation Algorithm (UTS #10) with the orders of Unicode CLDR 49.0.0.

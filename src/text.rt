@@ -1,4 +1,4 @@
-// Copyright 2026 The collate contributors
+// Copyright 2027 The collate contributors
 // SPDX-License-Identifier: Apache-2.0
 
 //! A text read as the elements of its key, a piece at a time.
