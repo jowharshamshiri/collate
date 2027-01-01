@@ -32,6 +32,20 @@ pub fn marks(name: &str, collator: &Collator<'_>) {
     }
 }
 
+/// The characters that are in the most sequences, and letters that each have a mark of every class.
+pub fn sequences(root: &Order, japanese: &Order, chinese: &Order) {
+    let every: String = (0x300..0x370).filter_map(char::from_u32).collect();
+    let texts = [("ー in Japanese", japanese, "ー".to_string()), ("ꪻ in the root", chinese, "ꪻ".to_string()), ("u with 112 marks in Chinese", chinese, format!("u{every}"))];
+    for (name, own, part) in &texts {
+        let collator = Collator::new(root, Some(own));
+        for count in [50_000, 100_000, 200_000] {
+            let text = part.repeat(count / part.chars().count());
+            let key = measured(|| assert!(!collator.sort_key(&text).is_empty()));
+            println!("{count} characters, {name}: {key:.1} ms for a key");
+        }
+    }
+}
+
 /// Names of a given name and a family name, drawn the same way each time.
 fn names(first: &[&str], last: &[&str], count: usize) -> Vec<String> {
     let mut state: u32 = 7;

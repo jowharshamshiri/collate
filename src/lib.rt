@@ -1,7 +1,7 @@
 // Copyright 2027 The collate contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Sorting texts as a language does: the Unicode Collation Algorithm (UTS #10) with the orders of Unicode CLDR 49.0.0.
+//! Sorting texts as a language does: the Unicode Collation Algorithm (UTS #10) with the orders of Unicode CLDR 49.
 //!
 //! The orders are not in the can: a program reads the files that the can's repository makes, and gives their bytes to `Order::read`:
 //! that of the root, which most languages share, and that of a language if it has one of its own.

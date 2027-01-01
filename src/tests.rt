@@ -166,6 +166,7 @@ fn root() -> Order {
             ('a', &[(A, 0x0500, SMALL)], None),
             ('A', &[(A, 0x0500, CAPITAL)], None),
             ('ａ', &[(A, 0x0500, 0x1000)], None),
+            ('ⓐ', &[(A, 0x0500, 0x2000)], None),
             ('b', &[(B, 0x0500, SMALL)], None),
             ('B', &[(B, 0x0500, CAPITAL)], None),
             ('c', &[(C, 0x0500, SMALL)], None),
@@ -250,7 +251,8 @@ fn capitals_can_come_first() {
     let root = root();
     let collator = Collator::new(&root, None);
     in_order(collator.case_first(CaseFirst::Upper), &["A", "a", "ａ", "Á", "á", "B", "b"]);
-    in_order(collator.case_first(CaseFirst::Lower), &["a", "ａ", "A", "á", "Á", "b", "B"]);
+    in_order(collator.case_first(CaseFirst::Lower), &["a", "ａ", "ⓐ", "A", "á", "Á", "b", "B"]);
+    in_order(collator, &["a", "ａ", "A", "ⓐ", "á"]);
     // A form by itself stays behind, whatever comes first.
     for first in [CaseFirst::Off, CaseFirst::Upper, CaseFirst::Lower] {
         in_order(collator.case_first(first), &["ba", "b\u{64b}a", "bb"]);
@@ -275,6 +277,8 @@ fn numbers_count_by_their_value() {
     equal(numeric, "a002", "a2");
     equal(numeric, "a000", "a0");
     equal(numeric, "1\u{662}", "12");
+    // What two numbers have in common is part of both.
+    in_order(numeric, &["109", "1001"]);
     // A number of any length, and what comes after it.
     in_order(numeric, &["99999999999999999999999999999999", "100000000000000000000000000000000", "100000000000000000000000000000000a"]);
     in_order(numeric, &["12a2", "12a10", "12b1"]);
@@ -292,11 +296,12 @@ fn punctuation_can_be_ignored() {
     equal(ignoring, "a-b", "ab");
     // A mark after it is ignored too, and one after a letter is not.
     equal(ignoring, "a-\u{301}b", "ab");
+    equal(ignoring, "a-\u{1}\u{301}b", "a-\u{1}b");
     in_order(ignoring, &["ab", "á-b"]);
     // U+FFFE keeps apart what stands on its sides.
     in_order(ignoring, &["a\u{fffe}b", "ab"]);
     // What is no punctuation stays, the sign next to it among them.
-    in_order(ignoring, &["bー", "b1"]);
+    in_order(ignoring, &["b", "bー", "b1"]);
     let thai = Order::read(file(8, &[], &[], &[])).unwrap();
     assert!(Collator::new(&root, Some(&thai)).is_ignoring_punctuation());
     equal(Collator::new(&root, Some(&thai)), "a-b", "ab");
@@ -309,6 +314,10 @@ fn accents_can_count_from_the_end() {
     let canadian = Order::read(file(1, &[], &[], &[])).unwrap();
     in_order(Collator::new(&root, None), &["aba", "abá", "ába", "ábá"]);
     in_order(Collator::new(&root, Some(&canadian)), &["aba", "ába", "abá", "ábá"]);
+    // What two texts have in common can decide: here a letter whose accent is higher than that of the mark.
+    let letters = [('x', [(A, 0x8800, SMALL)].as_slice(), None), ('y', [(A, 0x9500, SMALL)].as_slice(), None)];
+    let canadian = Order::read(file(1, &[], &letters, &[])).unwrap();
+    in_order(Collator::new(&root, Some(&canadian)), &["yx\u{301}a", "yxa"]);
 }
 
 #[test]
@@ -317,6 +326,9 @@ fn a_sequence_is_a_letter_of_its_own() {
     let root = root();
     let collator = Collator::new(&root, None);
     in_order(collator, &["cz", "ç", "h", "oz", "ôa", "ôz", "\u{1ed1}a"]);
+    in_order(collator, &["oz", "o\u{302}z"]);
+    // Its mark counts no more.
+    assert_eq!(collator.sort_key("ç").len(), collator.sort_key("c").len());
     // Whether the text has one character for it or several.
     equal(collator, "ç", "c\u{327}");
     equal(collator, "\u{1ed1}", "o\u{302}\u{301}");
@@ -340,7 +352,8 @@ fn a_sequence_can_skip_marks() {
     in_order(collator, &["o\u{300}\u{302}a", "oz", "o\u{302}\u{300}a"]);
     // So does a letter.
     in_order(collator, &["oa\u{302}", "oz"]);
-    // The marks that were skipped still count.
+    // The marks that were skipped still count, and the others no more.
+    assert_eq!(collator.sort_key("o\u{323}\u{302}").len(), collator.sort_key("o\u{323}").len());
     in_order(collator, &["ô", "o\u{323}\u{302}"]);
 }
 
@@ -388,16 +401,21 @@ fn a_language_changes_what_it_names() {
             ('a', &[(A, 0x0500, SMALL)], None),
             ('c', &[(C, 0x0500, SMALL)], None),
             ('b', &[(0x5e00_0000, 0x0500, SMALL)], None),
+            ('z', &[(Z, 0x0500, SMALL)], None),
         ],
-        &[("", 'a', "a", &[(0x5f00_0000, 0x0500, SMALL)]), ("", 'c', "h", &[(0x2f80_0000, 0x0500, SMALL)])],
+        &[
+            ("", 'a', "a", &[(0x5f00_0000, 0x0500, SMALL)]),
+            ("", 'c', "h", &[(0x2f80_0000, 0x0500, SMALL)]),
+            ("", 'z', "z", &[(0x6000_0000, 0x0500, SMALL)]),
+        ],
     );
     let own = Order::read(own).unwrap();
     let collator = Collator::new(&root, Some(&own));
     in_order(collator, &["1", "\u{627}", "a", "cz", "ch", "h", "z", "b", "aa"]);
     // Where two texts part within a sequence, it counts in both.
     in_order(collator, &["zab", "zaa"]);
-    in_order(collator, &["zaaz", "zaab"]);
-    in_order(collator, &["cz", "ch"]);
+    in_order(collator, &["haaa", "haab"]);
+    in_order(collator, &["azzz", "azzb"]);
     // The root is as it was.
     in_order(Collator::new(&root, None), &["aa", "b", "ch", "cz", "\u{627}"]);
 }

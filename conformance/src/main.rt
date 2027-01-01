@@ -62,6 +62,7 @@ fn main() {
             let (root, chinese) = (order(files, "root"), order(files, "zh"));
             time::marks("root", &Collator::new(&root, None));
             time::marks("zh", &Collator::new(&root, Some(&chinese)));
+            time::sequences(&root, &order(files, "ja"), &chinese);
             time::sorting(&root, &order(files, "de-phonebk"), &order(files, "fa"));
             0
         }

@@ -226,7 +226,7 @@ impl<'a> Reader<'a> {
 
     /// The list of the longest sequence that the letter before `at` is in. The characters of it after the letter are then used.
     fn sequence(&mut self, order: &Order, place: usize) -> usize {
-        // No character of CLDR is in more than 700.
+        // No character of CLDR is in more than 250.
         let count = (order.at(place.saturating_add(2)) as usize).min(4096);
         let first = place.saturating_add(3);
         let mut found = order.at(place) as usize;

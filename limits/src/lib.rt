@@ -7,4 +7,25 @@
 #![targets("x86_64-linux")]
 #![total]
 
-// <A function or more that call every public function of collate.>
+use std::cmp::Ordering;
+
+use collate::{CaseFirst, Collator, Order, OrderError, Strength};
+
+pub fn read(root: Vec<u8>, own: Vec<u8>) -> Result<(Order, Order), OrderError> {
+    Ok((Order::read(root)?, Order::read(own)?))
+}
+
+pub fn told(error: OrderError) -> String {
+    error.to_string()
+}
+
+pub fn compared(root: &Order, own: &Order, a: &str, b: &str) -> (Ordering, Vec<u8>, bool) {
+    let collator = Collator::new(root, Some(own))
+        .strength(Strength::Base)
+        .case_level(true)
+        .case_first(CaseFirst::Upper)
+        .numeric(true)
+        .ignore_punctuation(true);
+    let is_plain = collator.is_case_first() == CaseFirst::Off && !collator.is_ignoring_punctuation();
+    (collator.compare(a, b), collator.sort_key(a), is_plain)
+}
