@@ -33,6 +33,8 @@ pub struct Root {
     pub han: Vec<(u32, u32, bool)>,
     /// The first primary weight of each group and script, in order, with its name in capitals.
     pub groups: Vec<(u32, String)>,
+    /// The characters after U+FDD1 that name the first weight of a group in rules, with that weight.
+    pub starts: BTreeMap<char, u32>,
     pub version: String,
 }
 
@@ -85,7 +87,7 @@ fn element(text: &str, han: &[(u32, u32, bool)]) -> Weights {
 impl Root {
     pub fn read(path: &str) -> Root {
         let text = std::fs::read_to_string(path).unwrap_or_else(|_| panic!("{path} cannot be read"));
-        let mut root = Root { entries: BTreeMap::new(), han: Vec::new(), groups: Vec::new(), digits: BTreeMap::new(), version: String::new() };
+        let mut root = Root { entries: BTreeMap::new(), han: Vec::new(), groups: Vec::new(), starts: BTreeMap::new(), digits: BTreeMap::new(), version: String::new() };
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("[Unified_Ideograph ") {
                 let mut is_first_block = true;
@@ -113,6 +115,9 @@ impl Root {
             if let Some(first) = comment.find(" first primary") {
                 let primary = element(elements.trim().trim_start_matches('[').trim_end_matches(']'), &root.han).primary;
                 let name = comment[..first].to_uppercase();
+                if let Some(("FDD1", code)) = names.trim().split_once(' ') {
+                    root.starts.insert(characters(code)[0], primary);
+                }
                 if name != "UNASSIGNED" {
                     root.groups.push((primary, name));
                 }

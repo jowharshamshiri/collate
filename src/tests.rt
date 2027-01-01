@@ -52,7 +52,7 @@ fn place_of(length: usize) -> u32 {
 fn file(settings: u32, moves: &[u32], letters: &[Letter<'_>], sequences: &[Sequence<'_>]) -> Vec<u8> {
     let mut numbers: Vec<u32> = Vec::new();
     numbers.resize(12, 0);
-    put(&mut numbers, 0, u32::from_le_bytes(*b"CLT1"));
+    put(&mut numbers, 0, u32::from_le_bytes(*b"CLT2"));
     put(&mut numbers, 2, settings);
     put(&mut numbers, 3, 0x0c00_0000);
     let here = place(&numbers);
@@ -100,13 +100,29 @@ fn file(settings: u32, moves: &[u32], letters: &[Letter<'_>], sequences: &[Seque
                 if digit.is_none() && found.is_empty() {
                     own.wrapping_mul(4)
                 } else {
+                    // Those with the most before the letter first, then the longest, and then by their characters.
+                    found.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then(a.2.cmp(&b.2)));
+                    let mut shapes: Vec<(u32, u32)> = Vec::new();
+                    for (ahead, behind, _, _) in &found {
+                        shapes.push((*ahead, *behind));
+                    }
+                    shapes.dedup();
                     let record = place(&numbers);
                     numbers.push(own);
                     numbers.push(digit.map_or(0, |digit| digit.wrapping_add(1)));
-                    numbers.push(place_of(found.len()));
-                    for (ahead, behind, others, list) in &found {
-                        numbers.push(*ahead);
-                        numbers.push(*behind);
+                    numbers.push(place_of(shapes.len()));
+                    let mut start = place(&numbers).wrapping_add(place_of(shapes.len()).wrapping_mul(4));
+                    for &(ahead, behind) in &shapes {
+                        let mut count = 0u32;
+                        for other in &found {
+                            if (other.0, other.1) == (ahead, behind) {
+                                count = count.wrapping_add(1);
+                            }
+                        }
+                        numbers.extend_from_slice(&[ahead, behind, count, start]);
+                        start = start.wrapping_add(ahead.wrapping_add(behind).wrapping_add(1).wrapping_mul(count));
+                    }
+                    for (_, _, others, list) in &found {
                         numbers.extend_from_slice(others);
                         numbers.push(*list);
                     }
@@ -358,6 +374,34 @@ fn a_sequence_is_a_letter_of_its_own() {
 
 #[test]
 #[partial]
+fn each_of_many_sequences_is_found_and_the_longest_counts() {
+    let root = root();
+    // Each stands for the weight after the one before, in groups of one, two, three and five.
+    let weights: Vec<[(u32, u32, u32); 1]> = (0u32..11).map(|index| [(0x6000_0000u32.wrapping_add(index.wrapping_mul(0x100_0000)), 0x0500, SMALL)]).collect();
+    let of = |index: usize| weights.get(index).unwrap().as_slice();
+    let sequences = [
+        ("ab", 'z', "", of(10)),
+        ("b", 'z', "a", of(8)), ("b", 'z', "c", of(9)),
+        ("a", 'z', "", of(5)), ("b", 'z', "", of(6)), ("c", 'z', "", of(7)),
+        ("", 'z', "a", of(0)), ("", 'z', "b", of(1)), ("", 'z', "c", of(2)), ("", 'z', "h", of(3)), ("", 'z', "o", of(4)),
+    ];
+    let own = Order::read(file(0, &[], &[('z', &[(Z, 0x0500, SMALL)], None)], &sequences)).unwrap();
+    let collator = Collator::new(&root, Some(&own));
+    in_order(collator, &["z", "za", "zb", "zc", "zh", "zo"]);
+    in_order(collator, &["hz", "hza", "hzb", "hzc", "hzh", "hzo"]);
+    // What is no sequence, before the first of a group, between two and after the last.
+    for other in ["z1", "zz", "z9"] {
+        in_order(collator, &[other, "za"]);
+    }
+    // One with a character before it goes before a longer one that has none, one with two before both, and the longer of two with one.
+    for (text, letters, index) in [("zo", "z", 4), ("za", "z", 0), ("aza", "aza", 5), ("czb", "czb", 7), ("bzb", "bzb", 6), ("bza", "bz", 8), ("bzc", "bz", 9), ("abza", "abza", 10), ("abz", "abz", 10)] {
+        let plain = Order::read(file(0, &[], &[('z', of(index), None)], &[])).unwrap();
+        assert_eq!(collator.sort_key(text), Collator::new(&root, Some(&plain)).sort_key(letters), "{text}");
+    }
+}
+
+#[test]
+#[partial]
 fn a_sequence_can_skip_marks() {
     let root = root();
     let collator = Collator::new(&root, None);
@@ -373,6 +417,18 @@ fn a_sequence_can_skip_marks() {
     // The marks that were skipped still count, and the others no more.
     assert_eq!(collator.sort_key("o\u{323}\u{302}").len(), collator.sort_key("o\u{323}").len());
     in_order(collator, &["ô", "o\u{323}\u{302}"]);
+}
+
+#[test]
+#[partial]
+fn a_mark_that_a_sequence_has_taken_is_in_no_other() {
+    let root = root();
+    // Here the dot below and a circumflex are a sequence too, but the circumflex belongs to the o before them.
+    let own = file(0, &[], &[('\u{323}', &[(0, 0x9100, SMALL)], None)], &[("", '\u{323}', "\u{302}", &[(0, 0x9800, SMALL)])]);
+    let own = Order::read(own).unwrap();
+    let (plain, other) = (Collator::new(&root, None), Collator::new(&root, Some(&own)));
+    assert!(other.sort_key("a\u{323}\u{302}") != plain.sort_key("a\u{323}\u{302}"));
+    assert_eq!(other.sort_key("o\u{323}\u{302}"), plain.sort_key("o\u{323}\u{302}"));
 }
 
 #[test]
@@ -443,7 +499,7 @@ fn a_language_changes_what_it_names() {
 fn a_damaged_file_is_refused_or_gives_some_order() {
     let whole = file(0, &[], &[('a', &[(A, 0x0500, SMALL)], None)], &[("", 'a', "b", &[(B, 0x0500, SMALL)])]);
     assert_eq!(Order::read(Vec::new()).err(), Some(OrderError::NotAnOrder));
-    assert_eq!(Order::read(b"CLT2".to_vec()).err(), Some(OrderError::NotAnOrder));
+    assert_eq!(Order::read(b"CLT1".to_vec()).err(), Some(OrderError::NotAnOrder));
     for length in [4usize, 40, whole.len().wrapping_sub(4), whole.len().wrapping_sub(1)] {
         assert_eq!(Order::read(whole.get(..length).unwrap().to_vec()).err(), Some(OrderError::Damaged));
     }

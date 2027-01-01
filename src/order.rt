@@ -7,7 +7,7 @@
 //!
 //! | Place | What stands there |
 //! |---|---|
-//! | 0 | `CLT1` |
+//! | 0 | `CLT2` |
 //! | 1 | How many numbers the file has |
 //! | 2 | Settings: 1 accents from the end, 2 capitals first, 4 small letters first, 8 punctuation ignored |
 //! | 3 | The last primary weight of punctuation, or 0 if the order does not say it |
@@ -24,14 +24,18 @@
 //! |---|---|
 //! | 1 | One element: 6 bits that name its tertiary weight, and the highest 24 of its primary. The secondary is the common one |
 //! | 0 | The place of a list: how many elements, and each in two numbers, the primary weight, and the secondary and tertiary of 16 bits |
-//! | 2 | The place of a record: the place of the list, the value of a digit and 1, or 0, how many sequences the character is in, and these |
+//! | 2 | The place of a record: the place of the list, the value of a digit and 1, or 0, how many groups of sequences the character is in, and these |
 //!
-//! A sequence is: how many characters stand before the character, how many after it, each of them, and the place of its list. Those
-//! with the most before it stand first, and among these the longest.
+//! A group has the sequences with as many characters before the character, and as many after it: these two numbers, how many sequences there
+//! are, and the place of the first. The groups with the most before it stand first, and among these the longest. A sequence is each of
+//! its characters but that one, and the place of its list. Those of a group stand in the order of their characters, so that one is found
+//! by halves.
+
+use std::cmp::Ordering;
 
 use crate::error::OrderError;
 
-const MAGIC: u32 = u32::from_le_bytes(*b"CLT1");
+const MAGIC: u32 = u32::from_le_bytes(*b"CLT2");
 
 /// The secondary weight of a letter without an accent.
 pub(crate) const COMMON: u16 = 0x0500;
@@ -46,6 +50,15 @@ pub(crate) struct Element {
     pub secondary: u16,
     /// The highest 2 bits are the case: 0 small, 1 mixed, 2 capital.
     pub tertiary: u16,
+}
+
+/// The sequences of a record that have as many characters before its own and as many after it.
+#[derive(Clone, Copy)]
+pub(crate) struct Group {
+    pub before: usize,
+    pub after: usize,
+    count: usize,
+    first: usize,
 }
 
 /// An order: that of the root, or what a language has otherwise.
@@ -140,6 +153,55 @@ impl Order {
             }
         }
         false
+    }
+
+    /// How many groups of sequences a record has: each has up to 4 characters before its own, and up to 7 after it.
+    pub(crate) fn groups(&self, record: usize) -> usize {
+        (self.at(record.saturating_add(2)) as usize).min(40)
+    }
+
+    pub(crate) fn group(&self, record: usize, index: usize) -> Group {
+        let place = record.saturating_add(3).saturating_add(index.saturating_mul(4));
+        Group {
+            before: self.at(place) as usize,
+            after: self.at(place.saturating_add(1)) as usize,
+            count: self.at(place.saturating_add(2)) as usize,
+            first: self.at(place.saturating_add(3)) as usize,
+        }
+    }
+
+    /// The place of the list of a group's sequence that has these characters, which are as many as its sequences have.
+    pub(crate) fn sequence(&self, group: &Group, wanted: &[u32]) -> Option<usize> {
+        let size = wanted.len().saturating_add(1);
+        let mut low: usize = 0;
+        let mut high = group.count;
+        // Each round halves what is left.
+        for _ in 0..32 {
+            if low >= high {
+                return None;
+            }
+            let middle = low.saturating_add(high) / 2;
+            let place = group.first.saturating_add(middle.saturating_mul(size));
+            match self.compare(place, wanted) {
+                Ordering::Equal => return Some(self.at(place.saturating_add(wanted.len())) as usize),
+                Ordering::Less => low = middle.saturating_add(1),
+                Ordering::Greater => high = middle,
+            }
+        }
+        None
+    }
+
+    /// How the numbers from a place on stand to others.
+    fn compare(&self, place: usize, wanted: &[u32]) -> Ordering {
+        let mut next = place;
+        for &number in wanted {
+            let order = self.at(next).cmp(&number);
+            if order != Ordering::Equal {
+                return order;
+            }
+            next = next.saturating_add(1);
+        }
+        Ordering::Equal
     }
 
     /// Appends the elements of a list.

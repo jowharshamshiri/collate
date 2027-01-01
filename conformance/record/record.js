@@ -60,8 +60,8 @@ function named(language, wanted, seen = new Set()) {
     for (const [, name] of rules.matchAll(/\[import ([a-z]+)/g)) if (name !== 'und') out.push(...named(name, /standard|private/, seen));
     const plain = rules.replace(/#[^\n]*/g, '').replace(/\[[a-zA-Z]+[^\]]*\]/g, ' ').replace(/\\u([0-9A-F]{4})/g, (_, code) => String.fromCharCode(parseInt(code, 16)));
     for (const word of plain.split(/[\s&<=*|/'-]+/)) {
-      const list = [...word].filter((c) => !/[\uFDD0\u200e\u200f]/.test(c));
-      if (list.length > 1 && list.length < 5) out.push(list.join(''));
+      const list = [...word].filter((c) => !/[\uFDD0\uFDD1\u200e\u200f]/.test(c));
+      if (list.length > 1 && list.length < 9) out.push(list.join(''));
       out.push(...list);
     }
   }
@@ -71,7 +71,7 @@ function named(language, wanted, seen = new Set()) {
 /// What the file of orders is called in Node.js.
 function collator(file, options) {
   if (file === 'root') return new Intl.Collator('en', options);
-  const [, locale, kind] = file.match(/^(.*?)(?:-(search|phonebk|trad|compat|pinyin|stroke))?$/);
+  const [, locale, kind] = file.match(/^(.*?)(?:-(search|phonebk|trad|compat|pinyin|stroke|eor|emoji))?$/);
   const language = locale === 'und' ? 'en' : locale;
   if (kind === 'search') return new Intl.Collator(language, { usage: 'search', ...options });
   const found = new Intl.Collator(kind ? `${language}-u-co-${kind}` : language, options);
@@ -82,10 +82,13 @@ function collator(file, options) {
 let unsure = 0;
 for (const file of files) {
   const language = file.split('-')[0];
-  const kind = file.match(/-(search|phonebk|trad|compat|stroke)$/)?.[1] ?? 'standard';
-  const kinds = { phonebk: /phonebook|standard/, trad: /traditional|standard/, stroke: /stroke/, standard: /standard|pinyin|private-kana/ }[kind] ?? /./;
+  const kind = file.match(/-(search|phonebk|trad|compat|stroke|eor|emoji)$/)?.[1] ?? 'standard';
+  const kinds = { phonebk: /phonebook|standard/, trad: /traditional|standard/, stroke: /stroke/, eor: /eor/, emoji: /emoji/, standard: /standard|pinyin|private-kana/ }[kind] ?? /./;
   let own = language === 'root' || language === 'und' ? [] : named(language, kinds);
   if (/^[a-z]+-[A-Z][A-Z]/.test(file)) own.push(...named(file.split('-').slice(0, 2).join('-'), kinds));
+  if (kind === 'eor' || kind === 'emoji') own = named('root', kinds);
+  // The rule for these has the sign of a comment.
+  if (kind === 'emoji') own.push('#\u20e3', '#\ufe0f\u20e3', '*\ufe0f\u20e3', '1\ufe0f\u20e3');
   if (kind === 'search') own = own.filter((c) => !han.test(c));
   const plain = collator(file, {});
   const all = [...new Set([...common, ...own])].sort(plain.compare);

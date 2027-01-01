@@ -42,7 +42,9 @@ pub enum OrderError { NotAnOrder, Damaged }
 ## What each does
 
 **The files.** The can holds no order. `conformance/run.sh --files` makes them from CLDR: `root`, which most languages share, and one for each that changes something, named as `da`, `fr-CA`, `es-trad`,
-`de-phonebk` or `zh-stroke`. A language without a file, as English, French or Italian, sorts by `root` alone. Together they have 1.3 MB for 24 languages, and `root` 350 KB of that.
+`de-phonebk` or `zh-stroke`. A language without a file, as English, French or Italian, sorts by `root` alone. Two are for all
+languages: `und-eor`, the European order, in which only the letters from a to z and þ are letters of their own in Latin script, and `und-emoji`, which puts emoji in groups of their kinds, before currencies, digits and letters.
+Together they have 1.4 MB for 24 languages, of which `root` has 346 KB, `und-emoji` 57 KB and `und-eor` 16 KB.
 
 - **`Order::read`** takes the bytes of a file. The can reads no file itself.
 - **`Collator::new`** takes the root's order and that of a language. What the language has as its custom is set: in Danish capitals first, in Thai no punctuation, in Canadian French accents compared from the end.
@@ -66,7 +68,8 @@ A file that is damaged within gives a wrong order, and nothing worse.
 
 - **Marks.** A letter can have any number of them, and they have to be put in order. They are sorted once, and a few more steps for each letter find a sequence that skips some: of each of Unicode's classes only the first mark
   can belong to it, and a step goes over the rest of the class. So 200,000 marks on one letter take twice as long as 100,000.
-- **Sequences,** such as the Czech `ch`. A character is in 247 at most, the long mark of Japanese, and each is tried. That is the slowest text: about thirty times as slow per character as the quickest.
+- **Sequences,** such as the Czech `ch`. The repetition marks of Japanese are in up to 247, and 👩 among emoji in 177. Those with the same number of characters before and after are searched by halves. The slowest text is one of
+  the mark `ヾ`, about ten times as slow per character as one of the letter `a`.
 
 A number may have any length. Of two numbers with more than 65,535 digits each, the first digit that differs decides.
 
@@ -78,7 +81,7 @@ A number may have any length. Of two numbers with more than 65,535 digits each, 
 - **In bounds:** every index, slice and sum.
 - **Nothing beside their results:** the functions allocate, and read and write no file, clock or device (`specs/Allows.antt`).
 
-**Only tested:** that the order is right. `conformance/run.sh` goes through CLDR's two tests of the root's order, 210,156 texts each, and compares 36 orders with ICU, as Node.js has it, on 5,167,965 pairs of texts with 12 settings.
+**Only tested:** that the order is right. `conformance/run.sh` goes through CLDR's two tests of the root's order, 210,156 texts each, and compares 36 orders with ICU, as Node.js has it, on 5,471,958 pairs of texts with 12 settings.
 None differs.
 
 Rattle is experimental research software: a proof is checked by that toolchain, under the assumptions that the toolchain's proof report
@@ -96,7 +99,7 @@ states. A program built with proofs off has only the tests.
 
 - Find the file for a language tag.
 - Search a text for another. The files named `-search` say which letters are the same for that.
-- CLDR's orders by Zhuyin and by radicals, the European one, that of emoji and that of Korean by first consonants.
+- CLDR's orders by Zhuyin and by radicals, and that of Korean by first consonants.
 
 ## Licence
 

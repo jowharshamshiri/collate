@@ -139,6 +139,10 @@ impl<'a> Tailoring<'a> {
                 }
             }
         }
+        if text[at] == '\u{fdd1}' {
+            let start = text.get(at + 1).and_then(|c| self.root.starts.get(c)).expect("the first weight of a group");
+            return (vec![Element::of(Weights { primary: *start, secondary: crate::root::COMMON, tertiary: crate::root::COMMON, case: 0 })], 2);
+        }
         let primary = implicit(&self.root.han, text[at]);
         (vec![Element::of(Weights { primary, secondary: crate::root::COMMON, tertiary: crate::root::COMMON, case: 0 })], 1)
     }

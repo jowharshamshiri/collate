@@ -13,7 +13,7 @@ use std::str::Chars;
 
 use unicoil::{canonical_decomposition, combining_class};
 
-use crate::order::{COMMON, Element, Entry, Order};
+use crate::order::{COMMON, Element, Entry, Group, Order};
 
 /// How many characters are read ahead of a letter: more than any sequence has.
 const AHEAD: usize = 8;
@@ -26,6 +26,9 @@ const MOST_STEPS: usize = 255 + AHEAD;
 
 /// How many characters before a letter are kept: as many as a sequence can have there.
 const BEHIND: usize = 4;
+
+/// What no character is.
+const NONE: u32 = u32::MAX;
 
 /// A character of the decomposition.
 #[derive(Clone, Copy)]
@@ -226,31 +229,27 @@ impl<'a> Reader<'a> {
 
     /// The list of the longest sequence that the letter before `at` is in. The characters of it after the letter are then used.
     fn sequence(&mut self, order: &Order, place: usize) -> usize {
-        // No character of CLDR is in more than 250.
-        let count = (order.at(place.saturating_add(2)) as usize).min(4096);
-        let first = place.saturating_add(3);
+        let count = order.groups(place);
         let mut found = order.at(place) as usize;
         let mut length: usize = 0;
-        let mut next = first;
-        for _ in 0..count {
-            let before = (order.at(next) as usize).min(BEHIND);
-            let after = (order.at(next.saturating_add(1)) as usize).min(AHEAD);
-            let characters = next.saturating_add(2);
-            let end = characters.saturating_add(before).saturating_add(after);
-            if self.stands(order, characters, before, after) {
-                found = order.at(end) as usize;
-                length = after;
-                if before > 0 {
+        for index in 0..count {
+            let group = order.group(place, index);
+            let mut around = [NONE; BEHIND + AHEAD];
+            self.look_around(&group, &mut around);
+            let Some(wanted) = around.get(..group.before.saturating_add(group.after)) else { continue };
+            if let Some(list) = order.sequence(&group, wanted) {
+                found = list;
+                length = group.after;
+                if group.before > 0 {
                     self.take(length);
                     return found;
                 }
                 break;
             }
-            next = end.saturating_add(1);
         }
         self.take(length);
         if count > 0 {
-            found = self.skipping(order, first, count, found, length);
+            found = self.skipping(order, place, found, length);
         }
         found
     }
@@ -261,23 +260,22 @@ impl<'a> Reader<'a> {
         self.left = self.left.saturating_sub(count);
     }
 
-    /// Whether the characters of a sequence stand around the letter, which is just before `at`.
-    fn stands(&self, order: &Order, characters: usize, before: usize, after: usize) -> bool {
-        let Some(start) = self.at.checked_sub(before.saturating_add(1)) else { return false };
-        for index in 0..before.saturating_add(after) {
-            let wanted = order.at(characters.saturating_add(index));
-            let is_after = index >= before;
+    /// The characters around the letter, which is just before `at`: as many before it and after it as the sequences of a group have. Where
+    /// the text has none, or a sequence has taken it already, NONE stays.
+    fn look_around(&self, group: &Group, around: &mut [u32; BEHIND + AHEAD]) {
+        let Some(start) = self.at.checked_sub(group.before.saturating_add(1)) else { return };
+        for (index, slot) in around.iter_mut().enumerate() {
+            let is_after = index >= group.before;
             let place = start.saturating_add(index).saturating_add(if is_after { 1 } else { 0 });
             match self.parts.get(place) {
-                Some(part) if part.c as u32 == wanted && !(is_after && part.is_used) => {}
-                _ => return false,
+                Some(part) if !(is_after && part.is_used) => *slot = part.c as u32,
+                _ => {}
             }
         }
-        true
     }
 
     /// Makes a sequence longer by marks that do not stand next to it.
-    fn skipping(&mut self, order: &Order, first: usize, count: usize, found: usize, length: usize) -> usize {
+    fn skipping(&mut self, order: &Order, record: usize, found: usize, length: usize) -> usize {
         let mut found = found;
         // The characters of the sequence after its letter.
         let mut taken: Vec<u32> = Vec::new();
@@ -292,16 +290,17 @@ impl<'a> Reader<'a> {
             if part.class == 0 {
                 break;
             }
-            let list = if part.is_used { None } else { longer(order, first, count, &taken, part.c as u32) };
+            taken.push(part.c as u32);
+            let list = if part.is_used { None } else { longer(order, record, &taken) };
             if let Some(list) = list {
                 found = list;
-                taken.push(part.c as u32);
                 if let Some(used) = self.parts.get_mut(index) {
                     used.is_used = true;
                 }
                 // The next of its class has none before it now.
                 index = index.saturating_add(1);
             } else {
+                taken.pop();
                 index = index.saturating_add(part.step);
             }
         }
@@ -374,27 +373,13 @@ fn put_sorted(out: &mut Vec<Part>, marks: &mut Vec<(u8, usize, char)>) {
     marks.clear();
 }
 
-/// The list of the sequence that has these characters after its letter and one more, and none before it.
-fn longer(order: &Order, first: usize, count: usize, taken: &[u32], c: u32) -> Option<usize> {
-    let mut next = first;
-    for _ in 0..count {
-        let before = (order.at(next) as usize).min(BEHIND);
-        let after = (order.at(next.saturating_add(1)) as usize).min(AHEAD);
-        let characters = next.saturating_add(2);
-        if before == 0 && after == taken.len().saturating_add(1) {
-            let mut is_same = order.at(characters.saturating_add(taken.len())) == c;
-            let mut place = characters;
-            for &wanted in taken {
-                if order.at(place) != wanted {
-                    is_same = false;
-                }
-                place = place.saturating_add(1);
-            }
-            if is_same {
-                return Some(order.at(characters.saturating_add(after)) as usize);
-            }
+/// The list of a record's sequence that has these characters after its letter, and none before it.
+fn longer(order: &Order, record: usize, taken: &[u32]) -> Option<usize> {
+    for index in 0..order.groups(record) {
+        let group = order.group(record, index);
+        if group.before == 0 && group.after == taken.len() {
+            return order.sequence(&group, taken);
         }
-        next = characters.saturating_add(before).saturating_add(after).saturating_add(1);
     }
     None
 }

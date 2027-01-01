@@ -62,6 +62,13 @@ mutant long-list letters_come_before_accents_and_these_before_forms order.rt 'fo
 mutant short-tertiary letters_come_before_accents_and_these_before_forms order.rt 'let tertiary = self.at((self.at(8) as usize).saturating_add(place % 64));' 'let tertiary = self.at(self.at(8) as usize);'
 mutant needs-before a_language_changes_what_it_names order.rt '            if found == code {' '            if false {'
 mutant needs-below a_language_changes_what_it_names order.rt 'low = middle.saturating_add(1);' 'return false;'
+mutant search-below each_of_many_sequences_is_found_and_the_longest_counts order.rt 'Ordering::Less => low = middle.saturating_add(1),' 'Ordering::Less => return None,'
+mutant search-above each_of_many_sequences_is_found_and_the_longest_counts order.rt 'Ordering::Greater => high = middle,' 'Ordering::Greater => return None,'
+mutant search-order each_of_many_sequences_is_found_and_the_longest_counts order.rt 'self.at(next).cmp(&number)' 'number.cmp(&self.at(next))'
+mutant search-last each_of_many_sequences_is_found_and_the_longest_counts order.rt 'let mut high = group.count;' 'let mut high = group.count.saturating_sub(1);'
+mutant search-part each_of_many_sequences_is_found_and_the_longest_counts order.rt '            if order != Ordering::Equal {
+                return order;' '            if order == Ordering::Less {
+                return order;'
 
 # Reading a text.
 mutant common-mark a_sequence_is_a_letter_of_its_own text.rt '            same = same.saturating_add(1);' '            same = same.saturating_add(2);'
@@ -72,7 +79,10 @@ mutant marks-sorted marks_stand_in_the_order_of_their_classes text.rt '    marks
 mutant marks-stable marks_stand_in_the_order_of_their_classes text.rt 'marks.push((part.class, place, part.c));' 'marks.push((part.class, 0, part.c));'
 mutant sequence-used a_sequence_is_a_letter_of_its_own text.rt '        self.take(length);
         if count > 0 {' '        if count > 0 {'
-mutant sequence-before a_sequence_is_a_letter_of_its_own text.rt 'let Some(start) = self.at.checked_sub(before.saturating_add(1)) else' 'let Some(start) = self.at.checked_sub(before.saturating_add(2)) else'
+mutant sequence-before a_sequence_is_a_letter_of_its_own text.rt 'let Some(start) = self.at.checked_sub(group.before.saturating_add(1)) else' 'let Some(start) = self.at.checked_sub(group.before.saturating_add(2)) else'
+mutant taken-again a_mark_that_a_sequence_has_taken_is_in_no_other text.rt 'Some(part) if !(is_after && part.is_used) =>' 'Some(part) =>'
+mutant longest each_of_many_sequences_is_found_and_the_longest_counts text.rt 'let group = order.group(place, index);' 'let group = order.group(place, count.saturating_sub(index).saturating_sub(1));'
+mutant not-taken a_sequence_can_skip_marks text.rt '                taken.pop();' ''
 mutant skipping a_sequence_can_skip_marks text.rt '        if count > 0 {
             found' '        if false {
             found'

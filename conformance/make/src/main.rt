@@ -31,8 +31,11 @@ fn kind(name: &str) -> Option<&'static str> {
         "compat" => Some("compat"),
         "pinyin" => Some("pinyin"),
         "stroke" => Some("stroke"),
+        // Two for all languages.
+        "eor" => Some("eor"),
+        "emoji" => Some("emoji"),
         // An order for Korean by first consonants, those of other uses than sorting a list, and parts of others.
-        "searchjl" | "zhuyin" | "unihan" | "eor" | "emoji" => None,
+        "searchjl" | "zhuyin" | "unihan" => None,
         "private-pinyin" | "private-kana" | "private-unihan" => None,
         _ => panic!("the kind of order {name}"),
     }

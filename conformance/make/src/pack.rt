@@ -127,14 +127,24 @@ impl Writer {
     fn record(&mut self, list: &[Weights], digit: Option<u32>, sequences: &[(&Key, &Vec<Weights>)]) -> u32 {
         let own = self.list(list);
         let places: Vec<u32> = sequences.iter().map(|sequence| self.list(sequence.1)).collect();
-        let place = self.place();
-        self.numbers.extend([own, digit.map_or(0, |digit| digit + 1), sequences.len() as u32]);
+        // By how many characters stand before the character and how many after it: each with the list of its elements.
+        let mut groups: BTreeMap<(usize, usize), BTreeMap<Vec<u32>, u32>> = BTreeMap::new();
         for ((key, _), list) in sequences.iter().zip(places) {
             let after = &key.text[1..];
             assert!(key.before.len() <= 4 && after.len() <= 7, "the sequence {key:?} is too long");
-            self.numbers.extend([key.before.len() as u32, after.len() as u32]);
-            self.numbers.extend(key.before.iter().chain(after).map(|&c| c as u32));
-            self.numbers.push(list);
+            let characters = key.before.iter().chain(after).map(|&c| c as u32).collect();
+            groups.entry((key.before.len(), after.len())).or_insert(BTreeMap::new()).insert(characters, list);
+        }
+        let place = self.place();
+        self.numbers.extend([own, digit.map_or(0, |digit| digit + 1), groups.len() as u32]);
+        let mut first = place + 3 + 4 * groups.len() as u32;
+        for (&(before, after), found) in groups.iter().rev() {
+            self.numbers.extend([before as u32, after as u32, found.len() as u32, first]);
+            first += ((before + after + 1) * found.len()) as u32;
+        }
+        for (characters, list) in groups.values().rev().flatten() {
+            self.numbers.extend(characters);
+            self.numbers.push(*list);
         }
         place * 4 + 2
     }
@@ -182,7 +192,7 @@ pub fn write(root: &Root, changes: Option<&Changes>) -> Vec<u8> {
     tertiaries.resize(64, 0);
 
     let mut writer = Writer { numbers: vec![0; 12], lists: HashMap::new(), tertiaries };
-    writer.numbers[0] = u32::from_le_bytes(*b"CLT1");
+    writer.numbers[0] = u32::from_le_bytes(*b"CLT2");
     writer.numbers[2] = changes.map_or(0, |changes| changes.settings);
     writer.numbers[3] = root.groups.iter().find(|group| group.1 == "SYMBOL").expect("the group of symbols").0 - 1;
     writer.numbers[4] = writer.place();
@@ -206,9 +216,7 @@ pub fn write(root: &Root, changes: Option<&Changes>) -> Vec<u8> {
         let alone = Key { before: Vec::new(), text: vec![c] };
         let unlisted = vec![Weights { primary: implicit(&root.han, c), secondary: COMMON, tertiary: COMMON, case: 0 }];
         let list = found.get(&alone).copied().unwrap_or(&unlisted);
-        let mut sequences: Vec<(&Key, &Vec<Weights>)> = found.iter().filter(|entry| **entry.0 != alone).map(|(&key, &list)| (key, list)).collect();
-        sequences.sort_by_key(|sequence| std::cmp::Reverse((sequence.0.before.len(), sequence.0.text.len())));
-        assert!(sequences.len() <= 4096, "{c} begins {} sequences", sequences.len());
+        let sequences: Vec<(&Key, &Vec<Weights>)> = found.iter().filter(|entry| **entry.0 != alone).map(|(&key, &list)| (key, list)).collect();
         let digit = root.digits.get(&c).copied();
         let entry = if digit.is_none() && sequences.is_empty() { writer.entry(list) } else { writer.record(list, digit, &sequences) };
         pages.entry(c as u32 / 64).or_insert([0; 64])[c as usize % 64] = entry;
