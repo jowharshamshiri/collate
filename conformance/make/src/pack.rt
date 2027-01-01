@@ -181,7 +181,7 @@ pub fn write(root: &Root, changes: Option<&Changes>) -> Vec<u8> {
     let mut tertiaries: Vec<u16> = common.into_iter().rev().take(64).map(|found| found.1).collect();
     tertiaries.resize(64, 0);
 
-    let mut writer = Writer { numbers: vec![0; 10], lists: HashMap::new(), tertiaries };
+    let mut writer = Writer { numbers: vec![0; 12], lists: HashMap::new(), tertiaries };
     writer.numbers[0] = u32::from_le_bytes(*b"CLT1");
     writer.numbers[2] = changes.map_or(0, |changes| changes.settings);
     writer.numbers[3] = root.groups.iter().find(|group| group.1 == "SYMBOL").expect("the group of symbols").0 - 1;
@@ -230,6 +230,16 @@ pub fn write(root: &Root, changes: Option<&Changes>) -> Vec<u8> {
     }
     writer.numbers[9] = writer.place();
     writer.numbers.extend(first);
+    let mut needing: BTreeSet<u32> = BTreeSet::new();
+    for key in entries.values().flat_map(|found| found.keys()) {
+        needing.extend(key.text[1..].iter().map(|&c| c as u32));
+        if !key.before.is_empty() {
+            needing.insert(key.text[0] as u32);
+        }
+    }
+    writer.numbers[10] = writer.place();
+    writer.numbers[11] = needing.len() as u32;
+    writer.numbers.extend(needing);
     writer.numbers[1] = writer.place();
     writer.numbers.iter().flat_map(|number| number.to_le_bytes()).collect()
 }

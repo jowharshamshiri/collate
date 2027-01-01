@@ -15,6 +15,7 @@
 //! | 6, 7 | Where the ranges of Han characters are, and how many |
 //! | 8 | Where the tertiary weights are that a short entry names, 64 |
 //! | 9 | Where the first index is, of 544 numbers |
+//! | 10, 11 | Where the characters are, in the order of their numbers, that can stand in a sequence after another or need what is before them, and how many |
 //!
 //! An entry of a character is found by three steps: by its number over 2,048 a second index, in that by its number over 64 a page,
 //! and its entry in that. 0 says, at each step, that the order says nothing of the character. The lowest 2 bits of an entry are:
@@ -114,6 +115,31 @@ impl Order {
             }
             _ => Some(Entry::Record(place)),
         }
+    }
+
+    /// Whether the elements of a character depend on what stands before it, for the sequences of this order.
+    pub(crate) fn needs_before(&self, c: char) -> bool {
+        let code = c as u32;
+        let first = self.at(10) as usize;
+        let mut low: usize = 0;
+        let mut high = self.at(11) as usize;
+        // Each round halves what is left.
+        for _ in 0..32 {
+            if low >= high {
+                return false;
+            }
+            let middle = low.saturating_add(high) / 2;
+            let found = self.at(first.saturating_add(middle));
+            if found == code {
+                return true;
+            }
+            if found < code {
+                low = middle.saturating_add(1);
+            } else {
+                high = middle;
+            }
+        }
+        false
     }
 
     /// Appends the elements of a list.

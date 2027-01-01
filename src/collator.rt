@@ -102,11 +102,15 @@ impl<'a> Collator<'a> {
         self.ignores_punctuation
     }
 
-    /// Which text stands first. The texts are read side by side, and no farther than the first base letter that differs.
+    /// Which text stands first. The texts are read side by side, from where they differ to the first base letter that does.
     pub fn compare(&self, a: &str, b: &str) -> Ordering {
         if a == b {
             return Ordering::Equal;
         }
+        // What the texts have in common counts where accents are compared from the end, or where it says of what follows that it is
+        // ignored or part of a number.
+        let common = if self.is_backwards || self.ignores_punctuation || self.orders.is_numeric { 0 } else { self.orders.common(a, b) };
+        let (a, b) = (a.get(common..).unwrap_or(a), b.get(common..).unwrap_or(b));
         let mut left = Side::new(*self, a);
         let mut right = Side::new(*self, b);
         for _ in 0..left.most_bases() {
@@ -216,7 +220,7 @@ fn accents(elements: &[Element], is_backwards: bool) -> Vec<u16> {
 struct Side<'a> {
     collator: Collator<'a>,
     reader: Reader<'a>,
-    /// What was read and counts.
+    /// What was read.
     elements: Vec<Element>,
     /// The first of these whose base letter was not given yet.
     at: usize,
@@ -244,32 +248,37 @@ impl<'a> Side<'a> {
                     return base;
                 }
             }
-            let mut read = Vec::new();
-            if !self.reader.read(&mut read) {
+            let start = self.elements.len();
+            if !self.reader.read(&mut self.elements) {
                 return 0;
             }
-            for &element in read.as_slice() {
-                self.add(element);
+            if self.collator.ignores_punctuation || self.collator.moves {
+                for index in start..self.elements.len() {
+                    if let Some(&element) = self.elements.get(index) {
+                        let settled = self.settled(element);
+                        if let Some(place) = self.elements.get_mut(index) {
+                            *place = settled;
+                        }
+                    }
+                }
             }
         }
         0
     }
 
-    fn add(&mut self, element: Element) {
-        let mut element = element;
+    /// An element as the settings have it: nothing for punctuation that is ignored, and its script in its place.
+    fn settled(&mut self, element: Element) -> Element {
         if self.collator.ignores_punctuation {
             if element.primary != 0 {
                 self.is_ignoring = element.primary > SEPARATOR && element.primary <= self.collator.last_variable;
             }
             if self.is_ignoring {
-                return;
+                return Element { primary: 0, secondary: 0, tertiary: 0 };
             }
         }
-        if self.collator.moves && element.primary != 0 {
-            if let Some(own) = self.collator.orders.own {
-                element.primary = own.moved(element.primary);
-            }
+        match self.collator.orders.own {
+            Some(own) if self.collator.moves && element.primary != 0 => Element { primary: own.moved(element.primary), ..element },
+            _ => element,
         }
-        self.elements.push(element);
     }
 }

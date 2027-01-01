@@ -5,8 +5,9 @@
 //!
 //! The text is taken apart into its canonical decomposition as it is read: a letter with all its marks at once, and the marks sorted
 //! once. A sequence can skip marks: in `c`, a dot below and a cedilla, the letter goes with the cedilla (UTS #10, S2.1). A mark counts
-//! only if none of its class or a higher one stands before it. So of each class only the first mark can, and it is found by a step over
-//! the whole class before it: there are at most 255 classes, however many marks a letter has.
+//! only if none of its class or a higher one stands before it that the sequence has not taken. So of each class only the first mark can
+//! that is left, and where that is no part of the sequence, a step goes over the whole class: there are at most 255 classes, however many
+//! marks a letter has.
 
 use std::str::Chars;
 
@@ -19,6 +20,9 @@ const AHEAD: usize = 8;
 
 /// The most characters that one is taken apart into.
 const MOST_PARTS: usize = 18;
+
+/// The most marks that are looked at to make a sequence longer: one of each class, and those that it takes.
+const MOST_STEPS: usize = 255 + AHEAD;
 
 /// How many characters before a letter are kept: as many as a sequence can have there.
 const BEHIND: usize = 4;
@@ -41,6 +45,37 @@ pub(crate) struct Orders<'a> {
     pub own: Option<&'a Order>,
     /// Whether numbers count by their value.
     pub is_numeric: bool,
+}
+
+impl<'a> Orders<'a> {
+    /// What two texts have in common at their start, in bytes, as far as the rest can be read without it.
+    pub fn common(&self, a: &str, b: &str) -> usize {
+        let mut same: usize = 0;
+        for (one, other) in a.as_bytes().iter().zip(b.as_bytes()) {
+            if one != other {
+                break;
+            }
+            same = same.saturating_add(1);
+        }
+        // Back to a character of both texts that stands for itself. Where there is none near, the texts are read from their start.
+        let end = same;
+        for _ in 0..32 {
+            same = same.saturating_sub(1);
+            if same == 0 {
+                return 0;
+            }
+            if let Some(c) = a.get(same..).and_then(|rest| rest.chars().next()) {
+                let first = if c < '\u{c0}' { c } else { first_of(c) };
+                let is_mark = first >= '\u{300}' && combining_class(first) != 0;
+                let needs_before = self.root.needs_before(first) || self.own.map_or(false, |own| own.needs_before(first));
+                let is_in_both = same.saturating_add(c.len_utf8()) <= end;
+                if is_in_both && !is_mark && !needs_before {
+                    return same;
+                }
+            }
+        }
+        0
+    }
 }
 
 #[derive(Drop)]
@@ -252,21 +287,23 @@ impl<'a> Reader<'a> {
             }
         }
         let mut index = self.at;
-        for _ in 0..256 {
+        for _ in 0..MOST_STEPS {
             let Some(&part) = self.parts.get(index) else { break };
             if part.class == 0 {
                 break;
             }
-            if !part.is_used {
-                if let Some(list) = longer(order, first, count, &taken, part.c as u32) {
-                    found = list;
-                    taken.push(part.c as u32);
-                    if let Some(used) = self.parts.get_mut(index) {
-                        used.is_used = true;
-                    }
+            let list = if part.is_used { None } else { longer(order, first, count, &taken, part.c as u32) };
+            if let Some(list) = list {
+                found = list;
+                taken.push(part.c as u32);
+                if let Some(used) = self.parts.get_mut(index) {
+                    used.is_used = true;
                 }
+                // The next of its class has none before it now.
+                index = index.saturating_add(1);
+            } else {
+                index = index.saturating_add(part.step);
             }
-            index = index.saturating_add(part.step);
         }
         found
     }

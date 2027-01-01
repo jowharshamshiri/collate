@@ -5,8 +5,11 @@
 //!
 //!     conformance root FILES TEST...         CLDR's own tests of the root's order, CollationTest_CLDR_*_SHORT.txt
 //!     conformance recorded FILES RECORD...   the answers that record.js wrote
+//!     conformance time FILES                 how long it takes, which is no comparison
 
 #![dialect(Rust)]
+
+mod time;
 
 use collate::{CaseFirst, Collator, Order, Strength};
 use std::cmp::Ordering;
@@ -55,7 +58,14 @@ fn main() {
     let failed = match words.as_slice() {
         ["root", files, tests @ ..] if !tests.is_empty() => tests.iter().map(|test| root(files, test)).sum(),
         ["recorded", files, records @ ..] if !records.is_empty() => records.iter().map(|record| recorded(files, record)).sum::<usize>(),
-        _ => panic!("conformance root FILES TEST... or conformance recorded FILES RECORD..."),
+        ["time", files] => {
+            let (root, chinese) = (order(files, "root"), order(files, "zh"));
+            time::marks("root", &Collator::new(&root, None));
+            time::marks("zh", &Collator::new(&root, Some(&chinese)));
+            time::sorting(&root, &order(files, "de-phonebk"), &order(files, "fa"));
+            0
+        }
+        _ => panic!("conformance root FILES TEST..., recorded FILES RECORD... or time FILES"),
     };
     if failed > 0 {
         std::process::exit(1);

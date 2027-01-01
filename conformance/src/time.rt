@@ -1,0 +1,80 @@
+// Copyright 2027 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! How long comparing takes: with very many marks on a letter, and for sorting names.
+
+use collate::{Collator, Order};
+use std::time::Instant;
+
+/// The least of five runs, in milliseconds.
+fn measured(mut run: impl FnMut()) -> f64 {
+    (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            run();
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .fold(f64::MAX, f64::min)
+}
+
+pub fn marks(name: &str, collator: &Collator<'_>) {
+    // Marks of many classes in an order that has to be changed, some of which make a sequence with the letter.
+    let marks: Vec<char> = (0x300..0x370).filter_map(char::from_u32).collect();
+    let kinds: [(&str, Vec<char>); 3] = [("of all kinds", marks), ("of one kind", vec!['\u{301}']), ("of two kinds", vec!['\u{308}', '\u{323}'])];
+    for (kind, marks) in &kinds {
+        for count in [50_000, 100_000, 200_000] {
+            let text: String = std::iter::once('u').chain((0..count).map(|index| marks[index * 7 % marks.len()])).collect();
+            let other = format!("{text}\u{300}");
+            let compared = measured(|| assert!(collator.compare(&text, &other) != std::cmp::Ordering::Equal || *kind != "of one kind"));
+            let key = measured(|| assert!(!collator.sort_key(&text).is_empty()));
+            println!("{name}: {count} marks {kind} on one letter: {compared:.1} ms to compare, {key:.1} ms for a key");
+        }
+    }
+}
+
+/// Names of a given name and a family name, drawn the same way each time.
+fn names(first: &[&str], last: &[&str], count: usize) -> Vec<String> {
+    let mut state: u32 = 7;
+    let mut draw = |below: usize| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (state >> 8) as usize % below
+    };
+    (0..count).map(|_| format!("{} {}{}", last[draw(last.len())], first[draw(first.len())], draw(100))).collect()
+}
+
+pub fn sorting(root: &Order, german: &Order, persian: &Order) {
+    let german_names = names(
+        &["Jörg", "Jürgen", "Anna", "Änne", "Lukas", "Zoë", "Émile", "Götz"],
+        &["Müller", "Mueller", "Muller", "Weiß", "Weiss", "Öztürk", "Schäfer", "Schaefer", "Zimmermann", "Ähren"],
+        10_000,
+    );
+    let persian_names = names(
+        &["آرش", "پروین", "ژاله", "کیان", "گلناز", "یاسمن", "چنار", "ابر"],
+        &["گلستان", "کوهستان", "دریا", "آسمان", "پرنده", "چشمه", "ژاله", "یاقوت"],
+        10_000,
+    );
+    for (name, own, names) in [("German", german, &german_names), ("Persian", persian, &persian_names)] {
+        let collator = Collator::new(root, Some(own));
+        let mut count = 0usize;
+        let compared = measured(|| {
+            count = 0;
+            let mut sorted = names.clone();
+            sorted.sort_by(|a, b| {
+                count += 1;
+                collator.compare(a, b)
+            });
+        });
+        let keys = measured(|| {
+            let mut sorted = names.clone();
+            sorted.sort_by_cached_key(|name| collator.sort_key(name));
+        });
+        println!("{name}: 10,000 names sorted in {compared:.1} ms with {count} comparisons, and in {keys:.1} ms by keys");
+    }
+    // The first letter decides, however long the rest is.
+    let collator = Collator::new(root, None);
+    for count in [10, 1_000_000] {
+        let (a, b) = (format!("a{}", "x".repeat(count)), format!("b{}", "x".repeat(count)));
+        let time = measured(|| (0..1000).for_each(|_| assert!(collator.compare(&a, &b) == std::cmp::Ordering::Less)));
+        println!("{} characters that differ in the first: {time:.2} µs to compare", count + 1);
+    }
+}
