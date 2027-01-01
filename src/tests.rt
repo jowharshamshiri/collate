@@ -1,0 +1,432 @@
+// Copyright 2027 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests on a small order that is made here. conformance/ has the tests on CLDR's orders.
+
+use std::cmp::Ordering;
+
+use crate::{CaseFirst, Collator, Order, OrderError, Strength};
+
+/// A character, its elements, and its value if it is a digit.
+type Letter<'a> = (char, &'a [(u32, u32, u32)], Option<u32>);
+
+/// The characters before and after one, and the elements of them all.
+type Sequence<'a> = (&'a str, char, &'a str, &'a [(u32, u32, u32)]);
+
+const SMALL: u32 = 0x0500;
+const CAPITAL: u32 = 0x9c00;
+
+#[partial]
+fn place(numbers: &[u32]) -> u32 {
+    numbers.len() as u32
+}
+
+#[partial]
+fn put_list(numbers: &mut Vec<u32>, list: &[(u32, u32, u32)]) -> u32 {
+    let start = place(numbers);
+    numbers.push(place_of(list.len()));
+    for &(primary, secondary, tertiary) in list {
+        numbers.push(primary);
+        numbers.push(secondary.wrapping_mul(0x1_0000).wrapping_add(tertiary));
+    }
+    start
+}
+
+#[partial]
+fn place_of(length: usize) -> u32 {
+    length as u32
+}
+
+/// A file with these letters and sequences, each with a page of its own where it needs one.
+#[partial]
+fn file(settings: u32, moves: &[u32], letters: &[Letter<'_>], sequences: &[Sequence<'_>]) -> Vec<u8> {
+    let mut numbers: Vec<u32> = Vec::new();
+    numbers.resize(12, 0);
+    numbers[0] = u32::from_le_bytes(*b"CLT1");
+    numbers[2] = settings;
+    numbers[3] = 0x0c00_0000;
+    numbers[4] = place(&numbers);
+    numbers[5] = place(moves).wrapping_div(3);
+    numbers.extend_from_slice(moves);
+    numbers[6] = place(&numbers);
+    numbers[7] = 2;
+    numbers.extend_from_slice(&[0x4e00, 0x9fff, 0x9000_0000, 0x3400, 0x4dbf, 0xa000_0000]);
+    numbers[8] = place(&numbers);
+    numbers.push(SMALL);
+    numbers.push(CAPITAL);
+    let filled = numbers.len().wrapping_add(62);
+    numbers.resize(filled, 0);
+    let first = numbers.len();
+    numbers[9] = place(&numbers);
+    numbers.resize(first.wrapping_add(544), 0);
+    for &(c, list, digit) in letters {
+        let mut found: Vec<(u32, u32, Vec<u32>, u32)> = Vec::new();
+        for &(before, letter, after, elements) in sequences {
+            if letter == c {
+                let mut others: Vec<u32> = Vec::new();
+                let (mut ahead, mut behind) = (0u32, 0u32);
+                for c in before.chars() {
+                    others.push(c as u32);
+                    ahead = ahead.wrapping_add(1);
+                }
+                for c in after.chars() {
+                    others.push(c as u32);
+                    behind = behind.wrapping_add(1);
+                }
+                let list = put_list(&mut numbers, elements);
+                found.push((ahead, behind, others, list));
+            }
+        }
+        let entry = match list {
+            // The short form, for the two common tertiary weights.
+            [(primary, 0x0500, SMALL)] if digit.is_none() && found.is_empty() => primary.wrapping_add(1),
+            [(primary, 0x0500, CAPITAL)] if digit.is_none() && found.is_empty() => primary.wrapping_add(5),
+            _ => {
+                let own = put_list(&mut numbers, list);
+                if digit.is_none() && found.is_empty() {
+                    own.wrapping_mul(4)
+                } else {
+                    let record = place(&numbers);
+                    numbers.push(own);
+                    numbers.push(digit.map_or(0, |digit| digit.wrapping_add(1)));
+                    numbers.push(place_of(found.len()));
+                    for (ahead, behind, others, list) in &found {
+                        numbers.push(*ahead);
+                        numbers.push(*behind);
+                        numbers.extend_from_slice(others);
+                        numbers.push(*list);
+                    }
+                    record.wrapping_mul(4).wrapping_add(2)
+                }
+            }
+        };
+        let code = c as usize;
+        let second = first.wrapping_add(code.wrapping_div(2048));
+        if numbers[second] == 0 {
+            numbers[second] = place(&numbers);
+            let end = numbers.len().wrapping_add(32);
+            numbers.resize(end, 0);
+        }
+        let page = (numbers[second] as usize).wrapping_add(code.wrapping_div(64).wrapping_rem(32));
+        if numbers[page] == 0 {
+            numbers[page] = place(&numbers);
+            let end = numbers.len().wrapping_add(64);
+            numbers.resize(end, 0);
+        }
+        let at = (numbers[page] as usize).wrapping_add(code.wrapping_rem(64));
+        numbers[at] = entry;
+    }
+    let mut needing: Vec<u32> = Vec::new();
+    for &(before, c, after, _) in sequences {
+        if !before.is_empty() {
+            needing.push(c as u32);
+        }
+        for c in after.chars() {
+            needing.push(c as u32);
+        }
+    }
+    needing.sort();
+    needing.dedup();
+    numbers[10] = place(&numbers);
+    numbers[11] = place_of(needing.len());
+    numbers.extend_from_slice(&needing);
+    numbers[1] = place(&numbers);
+    let mut bytes = Vec::new();
+    for number in &numbers {
+        bytes.extend_from_slice(&number.to_le_bytes());
+    }
+    bytes
+}
+
+const A: u32 = 0x2b00_0000;
+const B: u32 = 0x2d00_0000;
+const C: u32 = 0x2f00_0000;
+const H: u32 = 0x3900_0000;
+const O: u32 = 0x4700_0000;
+const Z: u32 = 0x5d00_0000;
+const ALEF: u32 = 0x6704_0000;
+
+/// Signs, digits, the letters a, b, c, h, o and z, alef, the long mark of Japanese, and six marks: a cedilla (of the class 202), a dot
+/// below (220), and a grave, an acute, a circumflex and a diaeresis (230). A cedilla makes a letter with c, a circumflex one with o, and
+/// with an acute another.
+#[partial]
+fn root() -> Order {
+    Order::read(file(
+        0,
+        &[],
+        &[
+            (' ', &[(0x0400_0000, 0x0500, SMALL)], None),
+            ('-', &[(0x050e_0000, 0x0500, SMALL)], None),
+            ('\u{fffe}', &[(0x0200_0000, 0x0500, SMALL)], None),
+            ('0', &[(0x1300_0000, 0x0500, SMALL)], Some(0)),
+            ('1', &[(0x1400_0000, 0x0500, SMALL)], Some(1)),
+            ('2', &[(0x1600_0000, 0x0500, SMALL)], Some(2)),
+            ('9', &[(0x2400_0000, 0x0500, SMALL)], Some(9)),
+            ('\u{662}', &[(0x1600_0000, 0x0500, SMALL)], Some(2)),
+            ('a', &[(A, 0x0500, SMALL)], None),
+            ('A', &[(A, 0x0500, CAPITAL)], None),
+            ('ａ', &[(A, 0x0500, 0x1000)], None),
+            ('b', &[(B, 0x0500, SMALL)], None),
+            ('B', &[(B, 0x0500, CAPITAL)], None),
+            ('c', &[(C, 0x0500, SMALL)], None),
+            ('h', &[(H, 0x0500, SMALL)], None),
+            ('o', &[(O, 0x0500, SMALL)], None),
+            ('z', &[(Z, 0x0500, SMALL)], None),
+            ('\u{627}', &[(ALEF, 0x0500, SMALL)], None),
+            ('ー', &[(0x0c02_0000, 0x0500, SMALL)], None),
+            ('\u{327}', &[(0, 0x9000, SMALL)], None),
+            ('\u{323}', &[(0, 0x9100, SMALL)], None),
+            ('\u{300}', &[(0, 0x8a00, SMALL)], None),
+            ('\u{301}', &[(0, 0x8800, SMALL)], None),
+            ('\u{302}', &[(0, 0x8b00, SMALL)], None),
+            ('\u{308}', &[(0, 0x8c00, SMALL)], None),
+            ('\u{64b}', &[(0, 0, 0xbd00)], None),
+            ('\u{1}', &[], None),
+        ],
+        &[
+            ("a", 'ー', "", &[(A, 0x0500, 0x0600)]),
+            ("", 'c', "\u{327}", &[(0x3000_0000, 0x0500, SMALL)]),
+            ("", 'o', "\u{302}\u{301}", &[(0x4900_0000, 0x0500, SMALL)]),
+            ("", 'o', "\u{302}", &[(0x4800_0000, 0x0500, SMALL)]),
+        ],
+    ))
+    .unwrap()
+}
+
+/// That one text stands before another, in both ways to ask and by their keys.
+#[partial]
+fn stands(collator: Collator<'_>, a: &str, b: &str, wanted: Ordering) {
+    assert_eq!(collator.compare(a, b), wanted, "{a} and {b}");
+    assert_eq!(collator.compare(b, a), wanted.reverse(), "{b} and {a}");
+    assert_eq!(collator.sort_key(a).cmp(&collator.sort_key(b)), wanted, "the keys of {a} and {b}");
+}
+
+#[partial]
+fn in_order(collator: Collator<'_>, texts: &[&str]) {
+    for pair in texts.windows(2) {
+        stands(collator, pair[0], pair[1], Ordering::Less);
+    }
+}
+
+#[partial]
+fn equal(collator: Collator<'_>, a: &str, b: &str) {
+    stands(collator, a, b, Ordering::Equal);
+}
+
+#[test]
+#[partial]
+fn letters_come_before_accents_and_these_before_forms() {
+    let root = root();
+    let collator = Collator::new(&root, None);
+    in_order(collator, &["", " ", "-", "1", "a", "ａ", "A", "á", "à", "ab", "áb", "b", "ba", "z", "\u{627}"]);
+    // An accent counts less than any letter after it, and a form less than any accent.
+    in_order(collator, &["àa", "ab", "Ab", "áb"]);
+    equal(collator, "a\u{1}b", "ab");
+}
+
+#[test]
+#[partial]
+fn a_strength_leaves_out_what_is_weaker() {
+    let root = root();
+    let collator = Collator::new(&root, None);
+    let base = collator.strength(Strength::Base);
+    equal(base, "áB", "Ab");
+    in_order(base, &["A", "b"]);
+    let accent = collator.strength(Strength::Accent);
+    equal(accent, "áB", "áb");
+    in_order(accent, &["A", "á"]);
+    let case = base.case_level(true);
+    equal(case, "áb", "ab");
+    equal(case, "ａ", "a");
+    in_order(case, &["ab", "áB", "Ab"]);
+    in_order(case.case_first(CaseFirst::Upper), &["Ab", "áB", "ab"]);
+    // With accents too, a mark has a case of its own, which is small.
+    in_order(accent.case_level(true), &["a", "A", "á", "Á"]);
+}
+
+#[test]
+#[partial]
+fn capitals_can_come_first() {
+    let root = root();
+    let collator = Collator::new(&root, None);
+    in_order(collator.case_first(CaseFirst::Upper), &["A", "a", "ａ", "Á", "á", "B", "b"]);
+    in_order(collator.case_first(CaseFirst::Lower), &["a", "ａ", "A", "á", "Á", "b", "B"]);
+    // A form by itself stays behind, whatever comes first.
+    for first in [CaseFirst::Off, CaseFirst::Upper, CaseFirst::Lower] {
+        in_order(collator.case_first(first), &["ba", "b\u{64b}a", "bb"]);
+    }
+    let upper = Order::read(file(2, &[], &[], &[])).unwrap();
+    let lower = Order::read(file(4, &[], &[], &[])).unwrap();
+    assert_eq!(Collator::new(&root, Some(&upper)).is_case_first(), CaseFirst::Upper);
+    assert_eq!(Collator::new(&root, Some(&lower)).is_case_first(), CaseFirst::Lower);
+    assert_eq!(collator.is_case_first(), CaseFirst::Off);
+    in_order(Collator::new(&root, Some(&upper)), &["A", "a"]);
+    in_order(Collator::new(&root, Some(&upper)).case_first(CaseFirst::Off), &["a", "A"]);
+}
+
+#[test]
+#[partial]
+fn numbers_count_by_their_value() {
+    let root = root();
+    let collator = Collator::new(&root, None);
+    in_order(collator, &["a10", "a2", "a\u{662}0"]);
+    let numeric = collator.numeric(true);
+    in_order(numeric, &["a", "a0", "a1", "a2", "a9", "a10", "a19", "a\u{662}0", "a100", "ab"]);
+    equal(numeric, "a002", "a2");
+    equal(numeric, "a000", "a0");
+    equal(numeric, "1\u{662}", "12");
+    // A number of any length, and what comes after it.
+    in_order(numeric, &["99999999999999999999999999999999", "100000000000000000000000000000000", "100000000000000000000000000000000a"]);
+    in_order(numeric, &["12a2", "12a10", "12b1"]);
+}
+
+#[test]
+#[partial]
+fn punctuation_can_be_ignored() {
+    let root = root();
+    let collator = Collator::new(&root, None);
+    in_order(collator, &["a b", "a-b", "ab"]);
+    assert!(!collator.is_ignoring_punctuation());
+    let ignoring = collator.ignore_punctuation(true);
+    equal(ignoring, "a b", "a-b");
+    equal(ignoring, "a-b", "ab");
+    // A mark after it is ignored too, and one after a letter is not.
+    equal(ignoring, "a-\u{301}b", "ab");
+    in_order(ignoring, &["ab", "á-b"]);
+    // U+FFFE keeps apart what stands on its sides.
+    in_order(ignoring, &["a\u{fffe}b", "ab"]);
+    // What is no punctuation stays, the sign next to it among them.
+    in_order(ignoring, &["bー", "b1"]);
+    let thai = Order::read(file(8, &[], &[], &[])).unwrap();
+    assert!(Collator::new(&root, Some(&thai)).is_ignoring_punctuation());
+    equal(Collator::new(&root, Some(&thai)), "a-b", "ab");
+}
+
+#[test]
+#[partial]
+fn accents_can_count_from_the_end() {
+    let root = root();
+    let canadian = Order::read(file(1, &[], &[], &[])).unwrap();
+    in_order(Collator::new(&root, None), &["aba", "abá", "ába", "ábá"]);
+    in_order(Collator::new(&root, Some(&canadian)), &["aba", "ába", "abá", "ábá"]);
+}
+
+#[test]
+#[partial]
+fn a_sequence_is_a_letter_of_its_own() {
+    let root = root();
+    let collator = Collator::new(&root, None);
+    in_order(collator, &["cz", "ç", "h", "oz", "ôa", "ôz", "\u{1ed1}a"]);
+    // Whether the text has one character for it or several.
+    equal(collator, "ç", "c\u{327}");
+    equal(collator, "\u{1ed1}", "o\u{302}\u{301}");
+    // What stands before a character can count too, and only right before it.
+    in_order(collator, &["aa", "aー", "aA"]);
+    in_order(collator, &["abー", "aba"]);
+    in_order(collator, &["baー", "bb"]);
+}
+
+#[test]
+#[partial]
+fn a_sequence_can_skip_marks() {
+    let root = root();
+    let collator = Collator::new(&root, None);
+    // The dot below stands between o and its circumflex once the marks are in order.
+    equal(collator, "o\u{302}\u{323}", "o\u{323}\u{302}");
+    in_order(collator, &["oz", "o\u{323}\u{302}a", "o\u{323}\u{302}\u{301}a"]);
+    equal(collator, "o\u{302}\u{301}\u{323}", "o\u{323}\u{302}\u{301}");
+    in_order(collator, &["ôz", "o\u{323}\u{302}\u{301}a"]);
+    // A mark of the same class keeps the circumflex from its letter.
+    in_order(collator, &["o\u{300}\u{302}a", "oz", "o\u{302}\u{300}a"]);
+    // So does a letter.
+    in_order(collator, &["oa\u{302}", "oz"]);
+    // The marks that were skipped still count.
+    in_order(collator, &["ô", "o\u{323}\u{302}"]);
+}
+
+#[test]
+#[partial]
+fn marks_stand_in_the_order_of_their_classes() {
+    let root = root();
+    let collator = Collator::new(&root, None);
+    equal(collator, "a\u{301}\u{323}", "a\u{323}\u{301}");
+    equal(collator, "a\u{301}\u{323}\u{327}b", "a\u{327}\u{323}\u{301}b");
+    // Those of one class stay as they are.
+    in_order(collator, &["a\u{301}\u{300}", "a\u{300}\u{301}"]);
+    // Very many of them.
+    let mut one = String::from("o");
+    let mut other = String::from("o");
+    for _ in 0..3000 {
+        one.push_str("\u{308}\u{323}");
+    }
+    for _ in 0..3000 {
+        other.push('\u{323}');
+    }
+    for _ in 0..3000 {
+        other.push('\u{308}');
+    }
+    equal(collator, &one, &other);
+}
+
+#[test]
+#[partial]
+fn characters_that_no_order_names_stand_by_their_numbers() {
+    let root = root();
+    let collator = Collator::new(&root, None);
+    // The first block of Han characters, the others, and the rest.
+    in_order(collator, &["z", "\u{627}", "\u{4e00}", "\u{4e01}", "\u{9fff}", "\u{3400}", "\u{3401}", "\u{378}", "\u{10ffff}"]);
+}
+
+#[test]
+#[partial]
+fn a_language_changes_what_it_names() {
+    let root = root();
+    let own = file(
+        0,
+        &[0x2a00_0000, 0x66ff_ffff, 0x2b00_0000, 0x6700_0000, 0x67ff_ffff, 0x2a00_0000],
+        &[
+            ('a', &[(A, 0x0500, SMALL)], None),
+            ('c', &[(C, 0x0500, SMALL)], None),
+            ('b', &[(0x5e00_0000, 0x0500, SMALL)], None),
+        ],
+        &[("", 'a', "a", &[(0x5f00_0000, 0x0500, SMALL)]), ("", 'c', "h", &[(0x2f80_0000, 0x0500, SMALL)])],
+    );
+    let own = Order::read(own).unwrap();
+    let collator = Collator::new(&root, Some(&own));
+    in_order(collator, &["1", "\u{627}", "a", "cz", "ch", "h", "z", "b", "aa"]);
+    // Where two texts part within a sequence, it counts in both.
+    in_order(collator, &["zab", "zaa"]);
+    in_order(collator, &["zaaz", "zaab"]);
+    in_order(collator, &["cz", "ch"]);
+    // The root is as it was.
+    in_order(Collator::new(&root, None), &["aa", "b", "ch", "cz", "\u{627}"]);
+}
+
+#[test]
+#[partial]
+fn a_damaged_file_is_refused_or_gives_some_order() {
+    let whole = file(0, &[], &[('a', &[(A, 0x0500, SMALL)], None)], &[("", 'a', "b", &[(B, 0x0500, SMALL)])]);
+    assert_eq!(Order::read(Vec::new()).err(), Some(OrderError::NotAnOrder));
+    assert_eq!(Order::read(b"CLT2".to_vec()).err(), Some(OrderError::NotAnOrder));
+    for length in [4usize, 40, whole.len().wrapping_sub(4), whole.len().wrapping_sub(1)] {
+        assert_eq!(Order::read(whole[..length].to_vec()).err(), Some(OrderError::Damaged));
+    }
+    let mut longer = whole.clone();
+    longer.extend_from_slice(&[0, 0]);
+    assert_eq!(Order::read(longer).err(), Some(OrderError::Damaged));
+    // Places outside of the file say nothing, and no number in it makes the can fail.
+    let mut at: usize = 8;
+    while at < 48 {
+        let mut broken = whole.clone();
+        for index in at..at.wrapping_add(4) {
+            broken[index] = 0xff;
+        }
+        let order = Order::read(broken).unwrap();
+        let collator = Collator::new(&order, Some(&order)).numeric(true);
+        assert_eq!(collator.compare("ab1", "ab1"), Ordering::Equal);
+        collator.sort_key("ab1\u{301}\u{4e00}");
+        at = at.wrapping_add(4);
+    }
+    assert_eq!(OrderError::NotAnOrder.to_string(), "this is no order of collate");
+    assert_eq!(OrderError::Damaged.to_string(), "the order is damaged");
+}
