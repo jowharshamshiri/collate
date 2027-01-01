@@ -1,0 +1,114 @@
+// Copyright 2027 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compares collate with what others say of the order of texts:
+//!
+//!     conformance root FILES TEST...         CLDR's own tests of the root's order, CollationTest_CLDR_*_SHORT.txt
+//!     conformance recorded FILES RECORD...   the answers that record.js wrote
+
+#![dialect(Rust)]
+
+use collate::{CaseFirst, Collator, Order, Strength};
+use std::cmp::Ordering;
+
+fn order(folder: &str, name: &str) -> Order {
+    let path = format!("{folder}/{name}");
+    let bytes = std::fs::read(&path).unwrap_or_else(|_| panic!("{path} cannot be read"));
+    Order::read(bytes).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+/// The test's lines stand in order. A surrogate alone is no character of a text here, and its line is left out.
+fn root(files: &str, path: &str) -> usize {
+    let root = order(files, "root");
+    let collator = Collator::new(&root, None).ignore_punctuation(path.contains("SHIFTED"));
+    let text = std::fs::read_to_string(path).unwrap_or_else(|_| panic!("{path} cannot be read"));
+    let mut last = String::new();
+    let (mut lines, mut left_out, mut failed) = (0, 0, 0);
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let codes = line.split(';').next().unwrap().split_whitespace().map(|code| u32::from_str_radix(code, 16).expect("a code point"));
+        let Some(next) = codes.map(char::from_u32).collect::<Option<String>>() else {
+            left_out += 1;
+            continue;
+        };
+        lines += 1;
+        let keys = collator.sort_key(&last).cmp(&collator.sort_key(&next));
+        let (there, back) = (collator.compare(&last, &next), collator.compare(&next, &last));
+        if there == Ordering::Greater || back != there.reverse() || keys != there {
+            failed += 1;
+            if failed <= 10 {
+                println!("{path}: {} before {}: {there:?}, {back:?}, by keys {keys:?}", last.escape_unicode(), next.escape_unicode());
+            }
+        }
+        last = next;
+    }
+    assert!(lines > 200_000, "{path} has {lines} lines");
+    println!("{path}: {lines} texts, {left_out} left out, {failed} fail");
+    failed
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = arguments.iter().map(|word| word.as_str()).collect();
+    let failed = match words.as_slice() {
+        ["root", files, tests @ ..] if !tests.is_empty() => tests.iter().map(|test| root(files, test)).sum(),
+        ["recorded", files, records @ ..] if !records.is_empty() => records.iter().map(|record| recorded(files, record)).sum::<usize>(),
+        _ => panic!("conformance root FILES TEST... or conformance recorded FILES RECORD..."),
+    };
+    if failed > 0 {
+        std::process::exit(1);
+    }
+}
+
+/// A record has the lines `order FILE SETTINGS` and, for each of these, `SIGN<tab>TEXT<tab>TEXT`.
+fn recorded(files: &str, path: &str) -> usize {
+    let root = order(files, "root");
+    let text = std::fs::read_to_string(path).unwrap_or_else(|_| panic!("{path} cannot be read"));
+    let mut failed = 0;
+    for part in text.split("order ").skip(1) {
+        let (head, lines) = part.split_once('\n').expect("a head");
+        let (file, words) = head.split_once(' ').expect("the settings");
+        let own = if file == "root" { None } else { Some(order(files, file)) };
+        let mut collator = Collator::new(&root, own.as_ref());
+        for word in words.split(',') {
+            collator = match word {
+                "base" => collator.strength(Strength::Base),
+                "accent" => collator.strength(Strength::Accent),
+                "case" => collator.strength(Strength::Base).case_level(true),
+                "variant" => collator,
+                "numeric" => collator.numeric(true),
+                "upper" => collator.case_first(CaseFirst::Upper),
+                "lower" => collator.case_first(CaseFirst::Lower),
+                "false" => collator.case_first(CaseFirst::Off),
+                "ignore" => collator.ignore_punctuation(true),
+                "count" => collator.ignore_punctuation(false),
+                _ => panic!("the setting {word}"),
+            };
+        }
+        let (mut count, mut wrong) = (0, 0);
+        for line in lines.lines() {
+            let mut fields = line.split('\t');
+            let (Some(sign), Some(a), Some(b)) = (fields.next(), fields.next(), fields.next()) else { panic!("{line}") };
+            let wanted = match sign {
+                "<" => Ordering::Less,
+                "=" => Ordering::Equal,
+                ">" => Ordering::Greater,
+                _ => panic!("{line}"),
+            };
+            count += 1;
+            let found = collator.compare(a, b);
+            let keys = collator.sort_key(a).cmp(&collator.sort_key(b));
+            if found != wanted || keys != wanted {
+                wrong += 1;
+                if wrong <= 6 {
+                    println!("{head}: {a} {sign} {b}: {found:?}, by keys {keys:?}   {} | {}", a.escape_unicode(), b.escape_unicode());
+                }
+            }
+        }
+        println!("{head}: {count} pairs, {wrong} differ");
+        failed += wrong;
+    }
+    failed
+}

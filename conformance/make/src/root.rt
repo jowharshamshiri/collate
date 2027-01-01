@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 /// The weights of an element as the file has them, each from the highest byte on. 0 is none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Weights {
     pub primary: u32,
     pub secondary: u16,
@@ -27,12 +27,12 @@ pub struct Key {
 
 pub struct Root {
     pub entries: BTreeMap<Key, Vec<Weights>>,
+    /// The values of decimal digits.
+    pub digits: BTreeMap<char, u32>,
     /// Han characters: the first and last of each range, and whether it is of the first block.
     pub han: Vec<(u32, u32, bool)>,
     /// The first primary weight of each group and script, in order, with its name in capitals.
     pub groups: Vec<(u32, String)>,
-    /// The primary weight after which nothing is listed, and where that of Han characters begins.
-    pub last_regular: u32,
     pub version: String,
 }
 
@@ -85,7 +85,7 @@ fn element(text: &str, han: &[(u32, u32, bool)]) -> Weights {
 impl Root {
     pub fn read(path: &str) -> Root {
         let text = std::fs::read_to_string(path).unwrap_or_else(|_| panic!("{path} cannot be read"));
-        let mut root = Root { entries: BTreeMap::new(), han: Vec::new(), groups: Vec::new(), last_regular: 0, version: String::new() };
+        let mut root = Root { entries: BTreeMap::new(), han: Vec::new(), groups: Vec::new(), digits: BTreeMap::new(), version: String::new() };
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("[Unified_Ideograph ") {
                 let mut is_first_block = true;
@@ -102,6 +102,7 @@ impl Root {
             }
         }
         assert!(!root.han.is_empty() && !root.version.is_empty(), "{path} has no head");
+        let mut digits: Vec<(char, u32)> = Vec::new();
         for line in text.lines() {
             if line.starts_with('[') || line.starts_with('#') || line.trim().is_empty() {
                 continue;
@@ -121,8 +122,8 @@ impl Root {
                 Some((before, names)) => (characters(before), characters(names)),
                 None => (Vec::new(), characters(names)),
             };
-            if names == ['\u{fffe}'] || names == ['\u{ffff}'] || names[0] == '\u{fdd0}' || names[0] == '\u{fdd1}' {
-                // These stand below and above all in ICU, and are no characters.
+            if names[0] == '\u{fdd0}' || names[0] == '\u{fdd1}' {
+                // Marks of the file, and no characters.
                 continue;
             }
             let mut list = Vec::new();
@@ -131,14 +132,22 @@ impl Root {
                 if found.primary != 0 || found.secondary != 0 || found.tertiary != 0 {
                     list.push(found);
                 }
-                if found.primary < FIRST_HAN {
-                    root.last_regular = root.last_regular.max(found.primary);
-                }
+                let is_listed = found.primary < 0x8300_0000 || found.primary >= FIRST_HAN;
+                assert!(is_listed, "{line} stands where there is room for languages");
+            }
+            // A decimal digit has the weight of the ASCII one, which are one step apart.
+            if names.len() == 1 && comment.split('\t').next().unwrap().ends_with(" Nd") {
+                digits.push((names[0], list[0].primary));
             }
             assert!(root.entries.insert(Key { before, text: names }, list).is_none(), "{line} twice");
         }
         root.groups.sort();
-        assert!(root.last_regular < 0x8800_0000, "the last weight is {:x}", root.last_regular);
+        let ascii: Vec<u32> = digits.iter().filter(|digit| digit.0.is_ascii()).map(|digit| digit.1).collect();
+        assert!(ascii.len() == 10, "the digits of ASCII");
+        for (c, primary) in digits {
+            let value = ascii.iter().position(|&other| other == primary).unwrap_or_else(|| panic!("{c} has another weight than a digit"));
+            root.digits.insert(c, value as u32);
+        }
         root
     }
 }

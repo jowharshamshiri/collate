@@ -7,7 +7,7 @@
 //! and in each of those for forms, in the same way. What a rule puts after a place stands directly after it, before all that stood
 //! there.
 
-use crate::root::{COMMON, Weights};
+use crate::root::{COMMON, FIRST_HAN, Weights};
 use std::collections::{BTreeMap, HashMap};
 
 /// A place among others: that of the root before it, or one that was put in, by its number.
@@ -61,10 +61,13 @@ pub struct Places {
     below: HashMap<Level, After>,
     /// Of each place that was put in, after which of the root.
     homes: Vec<u32>,
+    /// The last secondary weight below those of accents by themselves, and the last tertiary weight of all.
+    last: [u32; 2],
 }
 
 impl Places {
-    pub fn new(mut primaries: Vec<u32>, mut secondaries: Vec<u32>, mut tertiaries: Vec<u32>) -> Places {
+    /// With the weights of the root, and the first secondary of those that are accents by themselves.
+    pub fn new(mut primaries: Vec<u32>, mut secondaries: Vec<u32>, mut tertiaries: Vec<u32>, first_accent: u32) -> Places {
         // An accent and a form can be put before the common one, where the root may have none.
         secondaries.push(0x0200);
         tertiaries.push(0x0200);
@@ -72,7 +75,8 @@ impl Places {
             list.sort();
             list.dedup();
         }
-        Places { roots: [primaries, secondaries, tertiaries], primaries: After::new(), below: HashMap::new(), homes: Vec::new() }
+        let last = [*secondaries.iter().rev().find(|&&weight| weight < first_accent).unwrap(), *tertiaries.last().unwrap()];
+        Places { roots: [primaries, secondaries, tertiaries], primaries: After::new(), below: HashMap::new(), homes: Vec::new(), last }
     }
 
     fn after(&mut self, element: &Element, strength: u8) -> &mut After {
@@ -146,12 +150,22 @@ impl Places {
         let roots = &self.roots[strength as usize - 1];
         let end = [u32::MAX, 0xffff, 0x3fff][strength as usize - 1];
         for (&home, list) in after {
+            // What is put after nothing is an accent or a form by itself, which has to stand behind those that letters have (UTS #10,
+            // well-formedness).
+            assert!(home != 0 || strength > 1, "a letter after nothing");
+            let home = if home == 0 { self.last[strength as usize - 2] } else { home };
             let next = match roots.binary_search(&home) {
                 Ok(index) => roots.get(index + 1).copied().unwrap_or(end),
+                // Han characters stand 16 apart, and are not listed.
+                Err(_) if strength == 1 && home >= FIRST_HAN => home + 16,
                 Err(_) => panic!("{home:x} is no weight of the root"),
             };
-            let step = (next - home) / (list.len() as u32 + 1);
+            let mut step = (next - home) / (list.len() as u32 + 1);
             assert!(step > 0, "no room for {} after {home:x}", list.len());
+            if strength == 1 && step >= 256 {
+                // A weight whose last byte is 0 takes less room in a file.
+                step -= step % 256;
+            }
             for (index, &number) in list.iter().enumerate() {
                 weights.insert(number, home + step * (index as u32 + 1));
             }

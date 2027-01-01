@@ -1,0 +1,235 @@
+// Copyright 2027 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writing an order as the file that collate reads: src/order.rt says what stands where.
+
+use crate::root::{COMMON, FIRST_HAN, Key, OTHER_HAN, Root, Weights, implicit};
+use crate::tailoring::Changes;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Where the groups of scripts end, and what is no character begins.
+const END: u32 = 0xe400_0000;
+
+/// The name that the root's file has for the group of a script.
+fn group(script: &str) -> &'static str {
+    match script {
+        "Arab" => "ARABIC",
+        "Beng" => "BENGALI",
+        "Bopo" => "BOPOMOFO",
+        "Cyrl" => "CYRILLIC",
+        "Deva" => "DEVANAGARI",
+        "Gujr" => "GUJARATI",
+        "Guru" => "GURMUKHI",
+        "Hang" => "HANGUL",
+        "Hani" => "HAN",
+        "Hebr" => "HEBREW",
+        "Kana" => "HIRAGANA",
+        "Knda" => "KANNADA",
+        "Latn" => "LATIN",
+        "Mlym" => "MALAYALAM",
+        "Orya" => "ORIYA",
+        "Sinh" => "SINHALA",
+        "Taml" => "TAMIL",
+        "Telu" => "TELUGU",
+        "Thai" => "THAI",
+        "digit" => "DIGIT",
+        _ => panic!("the script {script}"),
+    }
+}
+
+/// Where each group stands that the order of scripts moves: its first and last weight, and its new first.
+fn moves(root: &Root, scripts: &[String]) -> Vec<[u32; 3]> {
+    // Scripts that begin at the same weight are one group, such as Hiragana and Katakana.
+    let mut groups: Vec<(u32, Vec<&str>)> = Vec::new();
+    for (start, name) in &root.groups {
+        match groups.last_mut() {
+            Some(group) if group.0 == *start => group.1.push(name),
+            _ => groups.push((*start, vec![name])),
+        }
+    }
+    let segment = |index: usize| (groups[index].0, groups.get(index + 1).map_or(END, |next| next.0));
+    let others = scripts.iter().position(|script| script == "others");
+    let (first, last) = match others {
+        Some(index) => (&scripts[..index], &scripts[index + 1..]),
+        None => (scripts, &scripts[scripts.len()..]),
+    };
+    let places = |names: &[String]| -> Vec<usize> {
+        names.iter().map(|name| groups.iter().position(|found| found.1.contains(&group(name))).unwrap_or_else(|| panic!("no group of {name}"))).collect()
+    };
+    let (first, last) = (places(first), places(last));
+    let is_named = |index: &usize| first.contains(index) || last.contains(index);
+    let fixed = ["SPACE", "PUNCTUATION", "SYMBOL", "CURRENCY", "DIGIT"];
+    let is_fixed = |index: &usize| fixed.contains(&groups[*index].1[0]);
+    let rest: Vec<usize> = (0..groups.len()).filter(|index| !is_named(index)).collect();
+    let mut order: Vec<usize> = rest.iter().copied().filter(|index| is_fixed(index)).collect();
+    order.extend(&first);
+    order.extend(rest.iter().filter(|index| !is_fixed(index)));
+    order.extend(&last);
+    let mut out: Vec<[u32; 3]> = Vec::new();
+    let mut start = groups[0].0;
+    for index in order {
+        let (from, end) = segment(index);
+        if from != start {
+            match out.last_mut() {
+                // Groups that stay side by side are one range.
+                Some(range) if range[1] == from - 1 && range[2].wrapping_add(from - range[0]) == start => range[1] = end - 1,
+                _ => out.push([from, end - 1, start]),
+            }
+        }
+        start += end - from;
+    }
+    assert!(start == END, "the groups end at {start:x}");
+    out
+}
+
+struct Writer {
+    numbers: Vec<u32>,
+    lists: HashMap<Vec<Weights>, u32>,
+    /// The weights that a short entry names, with the case.
+    tertiaries: Vec<u16>,
+}
+
+fn full_tertiary(weights: &Weights) -> u16 {
+    weights.tertiary + weights.case * 0x4000
+}
+
+impl Writer {
+    fn place(&self) -> u32 {
+        self.numbers.len() as u32
+    }
+
+    fn list(&mut self, list: &[Weights]) -> u32 {
+        if let Some(&place) = self.lists.get(list) {
+            return place;
+        }
+        assert!(list.len() <= 64, "a list of {}", list.len());
+        let place = self.place();
+        self.numbers.push(list.len() as u32);
+        for weights in list {
+            self.numbers.push(weights.primary);
+            self.numbers.push(weights.secondary as u32 * 0x1_0000 + full_tertiary(weights) as u32);
+        }
+        self.lists.insert(list.to_vec(), place);
+        place
+    }
+
+    fn entry(&mut self, list: &[Weights]) -> u32 {
+        if let [weights] = list {
+            if weights.secondary == COMMON && weights.primary % 256 == 0 && weights.primary != 0 {
+                if let Some(index) = self.tertiaries.iter().position(|&other| other == full_tertiary(weights)) {
+                    return weights.primary + index as u32 * 4 + 1;
+                }
+            }
+        }
+        self.list(list) * 4
+    }
+
+    fn record(&mut self, list: &[Weights], digit: Option<u32>, sequences: &[(&Key, &Vec<Weights>)]) -> u32 {
+        let own = self.list(list);
+        let places: Vec<u32> = sequences.iter().map(|sequence| self.list(sequence.1)).collect();
+        let place = self.place();
+        self.numbers.extend([own, digit.map_or(0, |digit| digit + 1), sequences.len() as u32]);
+        for ((key, _), list) in sequences.iter().zip(places) {
+            let after = &key.text[1..];
+            assert!(key.before.len() <= 4 && after.len() <= 7, "the sequence {key:?} is too long");
+            self.numbers.extend([key.before.len() as u32, after.len() as u32]);
+            self.numbers.extend(key.before.iter().chain(after).map(|&c| c as u32));
+            self.numbers.push(list);
+        }
+        place * 4 + 2
+    }
+}
+
+/// The file of the root's order, or of what a language changes in it.
+pub fn write(root: &Root, changes: Option<&Changes>) -> Vec<u8> {
+    let nothing = BTreeMap::new();
+    let own = changes.map_or(&nothing, |changes| &changes.entries);
+    let is_suppressed = |c: char| changes.is_some_and(|changes| changes.suppressed.contains(&c));
+    // What the file says of each character: what begins with it.
+    let mut entries: BTreeMap<char, BTreeMap<&Key, &Vec<Weights>>> = BTreeMap::new();
+    let mut named: BTreeSet<char> = own.keys().map(|key| key.text[0]).collect();
+    if let Some(changes) = changes {
+        named.extend(changes.suppressed.iter().copied());
+    }
+    for (key, list) in &root.entries {
+        let c = key.text[0];
+        if changes.is_some() && !named.contains(&c) {
+            continue;
+        }
+        // A text is taken apart before it is looked up.
+        let text: String = key.before.iter().chain(&key.text).collect();
+        if crate::tailoring::decomposed(&text) != text.chars().collect::<Vec<char>>() {
+            continue;
+        }
+        let is_single = key.before.is_empty() && key.text.len() == 1;
+        if is_single || !is_suppressed(c) {
+            entries.entry(c).or_insert(BTreeMap::new()).insert(key, list);
+        }
+    }
+    for (key, list) in own {
+        entries.entry(key.text[0]).or_insert(BTreeMap::new()).insert(key, list);
+    }
+
+    let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
+    for list in entries.values().flat_map(|found| found.values()) {
+        if let [weights] = list.as_slice() {
+            *counts.entry(full_tertiary(weights)).or_insert(0) += 1;
+        }
+    }
+    let mut common: Vec<(usize, u16)> = counts.into_iter().map(|(weight, count)| (count, weight)).collect();
+    common.sort();
+    let mut tertiaries: Vec<u16> = common.into_iter().rev().take(64).map(|found| found.1).collect();
+    tertiaries.resize(64, 0);
+
+    let mut writer = Writer { numbers: vec![0; 10], lists: HashMap::new(), tertiaries };
+    writer.numbers[0] = u32::from_le_bytes(*b"CLT1");
+    writer.numbers[2] = changes.map_or(0, |changes| changes.settings);
+    writer.numbers[3] = root.groups.iter().find(|group| group.1 == "SYMBOL").expect("the group of symbols").0 - 1;
+    writer.numbers[4] = writer.place();
+    if let Some(changes) = changes {
+        for range in moves(root, &changes.scripts) {
+            writer.numbers.extend(range);
+        }
+    }
+    writer.numbers[5] = (writer.place() - writer.numbers[4]) / 3;
+    writer.numbers[6] = writer.place();
+    for &(from, to, is_first_block) in &root.han {
+        writer.numbers.extend([from, to, if is_first_block { FIRST_HAN } else { OTHER_HAN }]);
+    }
+    writer.numbers[7] = (writer.place() - writer.numbers[6]) / 3;
+    writer.numbers[8] = writer.place();
+    let tertiaries: Vec<u32> = writer.tertiaries.iter().map(|&weight| weight as u32).collect();
+    writer.numbers.extend(tertiaries);
+
+    let mut pages: BTreeMap<u32, [u32; 64]> = BTreeMap::new();
+    for (&c, found) in &entries {
+        let alone = Key { before: Vec::new(), text: vec![c] };
+        let unlisted = vec![Weights { primary: implicit(&root.han, c), secondary: COMMON, tertiary: COMMON, case: 0 }];
+        let list = found.get(&alone).copied().unwrap_or(&unlisted);
+        let mut sequences: Vec<(&Key, &Vec<Weights>)> = found.iter().filter(|entry| **entry.0 != alone).map(|(&key, &list)| (key, list)).collect();
+        sequences.sort_by_key(|sequence| std::cmp::Reverse((sequence.0.before.len(), sequence.0.text.len())));
+        assert!(sequences.len() <= 4096, "{c} begins {} sequences", sequences.len());
+        let digit = root.digits.get(&c).copied();
+        let entry = if digit.is_none() && sequences.is_empty() { writer.entry(list) } else { writer.record(list, digit, &sequences) };
+        pages.entry(c as u32 / 64).or_insert([0; 64])[c as usize % 64] = entry;
+    }
+    // Pages that are the same stand once.
+    let mut places: HashMap<[u32; 64], u32> = HashMap::new();
+    let mut seconds: BTreeMap<u32, [u32; 32]> = BTreeMap::new();
+    for (&number, page) in &pages {
+        let place = *places.entry(*page).or_insert(writer.numbers.len() as u32);
+        if place == writer.place() {
+            writer.numbers.extend(page);
+        }
+        seconds.entry(number / 32).or_insert([0; 32])[number as usize % 32] = place;
+    }
+    let mut first = [0u32; 544];
+    for (&number, second) in &seconds {
+        first[number as usize] = writer.place();
+        writer.numbers.extend(second);
+    }
+    writer.numbers[9] = writer.place();
+    writer.numbers.extend(first);
+    writer.numbers[1] = writer.place();
+    writer.numbers.iter().flat_map(|number| number.to_le_bytes()).collect()
+}

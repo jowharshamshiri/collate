@@ -189,46 +189,52 @@ impl<'a> Reader<'a> {
         self.orders.root.entry(c).map(|entry| (self.orders.root, entry))
     }
 
-    /// The list of the longest sequence that the letter before `at` begins or ends, whose other characters are then used.
+    /// The list of the longest sequence that the letter before `at` is in. The characters of it after the letter are then used.
     fn sequence(&mut self, order: &Order, place: usize) -> usize {
-        let own = order.at(place) as usize;
-        // No character of CLDR begins more than 700.
+        // No character of CLDR is in more than 700.
         let count = (order.at(place.saturating_add(2)) as usize).min(4096);
         let first = place.saturating_add(3);
-        let mut found = own;
+        let mut found = order.at(place) as usize;
         let mut length: usize = 0;
         let mut next = first;
         for _ in 0..count {
-            let size = (order.at(next.saturating_add(1)) as usize).min(AHEAD);
-            let is_before = order.at(next) == 1;
+            let before = (order.at(next) as usize).min(BEHIND);
+            let after = (order.at(next.saturating_add(1)) as usize).min(AHEAD);
             let characters = next.saturating_add(2);
-            if size > length && self.stands(order, characters, size, is_before) {
-                found = order.at(characters.saturating_add(size)) as usize;
-                length = size;
-                if is_before {
-                    // What stands before the letter was read, and nothing after it is used.
+            let end = characters.saturating_add(before).saturating_add(after);
+            if self.stands(order, characters, before, after) {
+                found = order.at(end) as usize;
+                length = after;
+                if before > 0 {
+                    self.take(length);
                     return found;
                 }
+                break;
             }
-            next = characters.saturating_add(size).saturating_add(1);
+            next = end.saturating_add(1);
         }
-        self.at = self.at.saturating_add(length);
-        self.left = self.left.saturating_sub(length);
+        self.take(length);
         if count > 0 {
             found = self.skipping(order, first, count, found, length);
         }
         found
     }
 
-    /// Whether the characters of a sequence stand next to the letter.
-    fn stands(&self, order: &Order, characters: usize, size: usize, is_before: bool) -> bool {
-        // The letter itself stands just before `at`.
-        let start = if is_before { self.at.checked_sub(size.saturating_add(1)) } else { Some(self.at) };
-        let Some(start) = start else { return false };
-        for index in 0..size {
+    /// Goes on by some parts.
+    fn take(&mut self, count: usize) {
+        self.at = self.at.saturating_add(count);
+        self.left = self.left.saturating_sub(count);
+    }
+
+    /// Whether the characters of a sequence stand around the letter, which is just before `at`.
+    fn stands(&self, order: &Order, characters: usize, before: usize, after: usize) -> bool {
+        let Some(start) = self.at.checked_sub(before.saturating_add(1)) else { return false };
+        for index in 0..before.saturating_add(after) {
             let wanted = order.at(characters.saturating_add(index));
-            match self.parts.get(start.saturating_add(index)) {
-                Some(part) if part.c as u32 == wanted && (is_before || !part.is_used) => {}
+            let is_after = index >= before;
+            let place = start.saturating_add(index).saturating_add(if is_after { 1 } else { 0 });
+            match self.parts.get(place) {
+                Some(part) if part.c as u32 == wanted && !(is_after && part.is_used) => {}
                 _ => return false,
             }
         }
@@ -331,13 +337,14 @@ fn put_sorted(out: &mut Vec<Part>, marks: &mut Vec<(u8, usize, char)>) {
     marks.clear();
 }
 
-/// The list of the sequence that has these characters after its letter and one more.
+/// The list of the sequence that has these characters after its letter and one more, and none before it.
 fn longer(order: &Order, first: usize, count: usize, taken: &[u32], c: u32) -> Option<usize> {
     let mut next = first;
     for _ in 0..count {
-        let size = (order.at(next.saturating_add(1)) as usize).min(AHEAD);
+        let before = (order.at(next) as usize).min(BEHIND);
+        let after = (order.at(next.saturating_add(1)) as usize).min(AHEAD);
         let characters = next.saturating_add(2);
-        if order.at(next) == 0 && size == taken.len().saturating_add(1) {
+        if before == 0 && after == taken.len().saturating_add(1) {
             let mut is_same = order.at(characters.saturating_add(taken.len())) == c;
             let mut place = characters;
             for &wanted in taken {
@@ -347,10 +354,10 @@ fn longer(order: &Order, first: usize, count: usize, taken: &[u32], c: u32) -> O
                 place = place.saturating_add(1);
             }
             if is_same {
-                return Some(order.at(characters.saturating_add(size)) as usize);
+                return Some(order.at(characters.saturating_add(after)) as usize);
             }
         }
-        next = characters.saturating_add(size).saturating_add(1);
+        next = characters.saturating_add(before).saturating_add(after).saturating_add(1);
     }
     None
 }

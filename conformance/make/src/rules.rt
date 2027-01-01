@@ -1,0 +1,262 @@
+// Copyright 2027 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! The rules of a language, as CLDR's files of collations write them (UTS #35, part 5).
+
+/// A rule or a setting, in the order of the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// `&`: what follows stands after this, or before it with the strength that is given.
+    Reset { before: Option<u8>, at: At },
+    /// `<`, `<<`, `<<<`, `<<<<` or `=`: 1 to 5.
+    Relation { strength: u8, prefix: String, text: String, extension: String },
+    /// What stands in brackets, its words.
+    Setting(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum At {
+    Text(String),
+    /// Such as `last regular`.
+    Position(String),
+}
+
+struct Reader {
+    characters: Vec<char>,
+    at: usize,
+}
+
+/// Reads rules, and stops at anything that is none.
+pub fn read(text: &str) -> Vec<Rule> {
+    let mut reader = Reader { characters: text.chars().collect(), at: 0 };
+    let mut rules = Vec::new();
+    loop {
+        reader.skip_space();
+        let Some(c) = reader.peek() else { return rules };
+        match c {
+            '&' => {
+                reader.at += 1;
+                rules.push(reader.reset());
+            }
+            '<' | '=' => reader.relation(&mut rules),
+            '[' => {
+                let words = reader.brackets();
+                rules.push(Rule::Setting(words.split_whitespace().map(|word| word.to_string()).collect()));
+            }
+            _ => panic!("no rule: {}", reader.near()),
+        }
+    }
+}
+
+fn is_syntax(c: char) -> bool {
+    c.is_ascii() && !c.is_ascii_alphanumeric()
+}
+
+/// Unicode's Pattern_White_Space, to which the marks of direction belong.
+fn is_space(c: char) -> bool {
+    matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}')
+}
+
+impl Reader {
+    fn peek(&self) -> Option<char> {
+        self.characters.get(self.at).copied()
+    }
+
+    fn near(&self) -> String {
+        let from = self.at.saturating_sub(20);
+        let to = (self.at + 20).min(self.characters.len());
+        self.characters[from..to].iter().collect()
+    }
+
+    fn skip_space(&mut self) {
+        while let Some(c) = self.peek() {
+            if c == '#' {
+                while self.peek().is_some_and(|c| c != '\n') {
+                    self.at += 1;
+                }
+            } else if is_space(c) {
+                self.at += 1;
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// What stands between brackets, which can hold others.
+    fn brackets(&mut self) -> String {
+        let start = self.at + 1;
+        let mut depth = 0;
+        while let Some(c) = self.peek() {
+            self.at += 1;
+            match c {
+                '[' => depth += 1,
+                ']' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return self.characters[start..self.at - 1].iter().collect();
+            }
+        }
+        panic!("a bracket is not closed: {}", self.near());
+    }
+
+    /// A text: with `is_list`, a `-` that is not quoted is given as None.
+    fn parts(&mut self, is_list: bool) -> Vec<Option<char>> {
+        let mut out = Vec::new();
+        self.skip_space();
+        while let Some(c) = self.peek() {
+            match c {
+                '\'' => {
+                    self.at += 1;
+                    if self.peek() == Some('\'') {
+                        out.push(Some('\''));
+                        self.at += 1;
+                        continue;
+                    }
+                    loop {
+                        let c = self.peek().unwrap_or_else(|| panic!("a quote is not closed"));
+                        self.at += 1;
+                        if c == '\\' && matches!(self.peek(), Some('u' | 'U')) {
+                            // A code point is one in quotes too.
+                            out.push(Some(self.escape()));
+                        } else if c != '\'' {
+                            out.push(Some(c));
+                        } else if self.peek() == Some('\'') {
+                            out.push(Some('\''));
+                            self.at += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                '\\' => {
+                    self.at += 1;
+                    out.push(Some(self.escape()));
+                }
+                '-' if is_list => {
+                    self.at += 1;
+                    out.push(None);
+                }
+                _ if is_syntax(c) || is_space(c) => break,
+                _ => {
+                    self.at += 1;
+                    out.push(Some(c));
+                }
+            }
+        }
+        self.skip_space();
+        out
+    }
+
+    /// The character after a `\`.
+    fn escape(&mut self) -> char {
+        let c = self.peek().expect("a character after \\");
+        self.at += 1;
+        let count = match c {
+            'u' => 4,
+            'U' => 8,
+            _ if is_syntax(c) => return c,
+            _ => panic!("the escape \\{c}"),
+        };
+        let code: String = self.characters[self.at..self.at + count].iter().collect();
+        self.at += count;
+        char::from_u32(u32::from_str_radix(&code, 16).expect("a code point")).expect("a character")
+    }
+
+    fn text(&mut self) -> String {
+        let text: String = self.parts(false).into_iter().flatten().collect();
+        assert!(!text.is_empty(), "a text is missing: {}", self.near());
+        text
+    }
+
+    fn reset(&mut self) -> Rule {
+        self.skip_space();
+        let mut before = None;
+        if self.peek() == Some('[') {
+            let words = self.brackets();
+            match words.strip_prefix("before ") {
+                Some(strength) => before = Some(strength.trim().parse().expect("a strength")),
+                None => return Rule::Reset { before, at: At::Position(words) },
+            }
+            self.skip_space();
+            if self.peek() == Some('[') {
+                let words = self.brackets();
+                return Rule::Reset { before, at: At::Position(words) };
+            }
+        }
+        Rule::Reset { before, at: At::Text(self.text()) }
+    }
+
+    fn relation(&mut self, rules: &mut Vec<Rule>) {
+        let mut strength = 0;
+        if self.peek() == Some('=') {
+            self.at += 1;
+            strength = 5;
+        } else {
+            while self.peek() == Some('<') {
+                self.at += 1;
+                strength += 1;
+            }
+            assert!(strength <= 4, "{}", self.near());
+        }
+        if self.peek() != Some('*') {
+            let mut text = self.text();
+            let mut prefix = String::new();
+            let mut extension = String::new();
+            if self.peek() == Some('|') {
+                self.at += 1;
+                prefix = text;
+                text = self.text();
+            }
+            if self.peek() == Some('/') {
+                self.at += 1;
+                extension = self.text();
+            }
+            rules.push(Rule::Relation { strength, prefix, text, extension });
+            return;
+        }
+        self.at += 1;
+        let list = self.parts(true);
+        assert!(!list.is_empty(), "a list is empty: {}", self.near());
+        for c in characters(&list) {
+            rules.push(Rule::Relation { strength, prefix: String::new(), text: c.to_string(), extension: String::new() });
+        }
+    }
+}
+
+/// The characters of a list, in which None stands between the first and the last of a range.
+fn characters(list: &[Option<char>]) -> Vec<char> {
+    let mut out: Vec<char> = Vec::new();
+    let mut index = 0;
+    while index < list.len() {
+        match list[index] {
+            Some(c) => out.push(c),
+            None => {
+                let from = *out.last().expect("the first of a range");
+                index += 1;
+                let to = list[index].expect("the last of a range");
+                assert!(from < to, "the range {from}-{to}");
+                out.extend((from as u32 + 1..=to as u32).map(|code| char::from_u32(code).expect("a character")));
+            }
+        }
+        index += 1;
+    }
+    out
+}
+
+/// The characters of a set such as `[a-c \u19BA]`, its words apart.
+pub fn set(words: &[String]) -> Vec<char> {
+    let text = words.join(" ");
+    let inner = text.strip_prefix('[').and_then(|text| text.strip_suffix(']')).unwrap_or_else(|| panic!("the set {text}"));
+    let mut out = Vec::new();
+    let mut reader = Reader { characters: inner.chars().collect(), at: 0 };
+    loop {
+        reader.skip_space();
+        if reader.peek().is_none() {
+            return out;
+        }
+        let list = reader.parts(true);
+        assert!(!list.is_empty(), "the set {text}");
+        out.extend(characters(&list));
+    }
+}

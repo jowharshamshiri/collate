@@ -1,0 +1,158 @@
+// Copyright 2027 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes collate's files into the folder OUT, made from the files of Unicode CLDR that fetch.sh puts in the folder DATA: `root`, and
+//! for each language of the file LANGUAGES and each of its regions and scripts what it has otherwise, named as `da` or `es-trad`:
+//!
+//!     make DATA LANGUAGES OUT
+//!
+//! It stops at any rule, setting or kind of order that it does not know, and prints each file and its size.
+
+#![dialect(Rust)]
+
+mod pack;
+mod places;
+mod root;
+mod rules;
+mod tailoring;
+
+use root::Root;
+use rules::Rule;
+use std::collections::BTreeMap;
+use tailoring::Tailoring;
+
+/// The name of a kind of order in a language tag, or None if it is left out.
+fn kind(name: &str) -> Option<&'static str> {
+    match name {
+        "standard" => Some("standard"),
+        "search" => Some("search"),
+        "phonebook" => Some("phonebk"),
+        "traditional" => Some("trad"),
+        "compat" => Some("compat"),
+        "pinyin" => Some("pinyin"),
+        "stroke" => Some("stroke"),
+        // An order for Korean by first consonants, those of other uses than sorting a list, and parts of others.
+        "searchjl" | "zhuyin" | "unihan" | "eor" | "emoji" => None,
+        "private-pinyin" | "private-kana" | "private-unihan" => None,
+        _ => panic!("the kind of order {name}"),
+    }
+}
+
+/// The orders of one file of CLDR.
+#[derive(Clone, Default)]
+struct Collations {
+    default: Option<String>,
+    rules: BTreeMap<String, String>,
+}
+
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        if let Some((_, rest)) = tag.split_once(&format!(" {name}={quote}")) {
+            return Some(rest.split(quote).next().unwrap().to_string());
+        }
+    }
+    None
+}
+
+impl Collations {
+    fn read(path: &str) -> Collations {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|_| panic!("{path} cannot be read"));
+        let mut out = Collations::default();
+        let mut short: Vec<String> = Vec::new();
+        let mut rest = text.as_str();
+        // The collation that the reader is in, or None if it is left out.
+        let mut current: Option<String> = None;
+        while let Some(start) = rest.find('<') {
+            rest = &rest[start..];
+            if rest.starts_with("<!--") {
+                rest = &rest[rest.find("-->").expect("the end of a comment") + 3..];
+                continue;
+            }
+            if let Some(inner) = rest.strip_prefix("<![CDATA[") {
+                let (rules, after) = inner.split_once("]]>").expect("the end of the rules");
+                if let Some(name) = &current {
+                    assert!(out.rules.insert(name.clone(), rules.to_string()).is_none(), "{path}: two texts of {name}");
+                }
+                rest = after;
+                continue;
+            }
+            let (tag, after) = rest.split_once('>').expect("the end of a tag");
+            rest = after;
+            if tag.starts_with("<defaultCollation") {
+                out.default = Some(after.split('<').next().unwrap().trim().to_string());
+            } else if tag.starts_with("<collation ") {
+                let name = attribute(tag, "type").expect("a kind of order");
+                let is_draft = matches!(attribute(tag, "draft").as_deref(), Some("unconfirmed" | "provisional"));
+                current = match attribute(tag, "alt").as_deref() {
+                    _ if is_draft => None,
+                    None if short.contains(&name) => None,
+                    None => Some(name),
+                    // The characters in use, which browsers have too.
+                    Some("short") => {
+                        out.rules.remove(&name);
+                        short.push(name.clone());
+                        Some(name)
+                    }
+                    // A proposal is no part of CLDR yet.
+                    Some("proposed") => None,
+                    Some(alt) => panic!("{path}: {name} in the variant {alt}"),
+                };
+            } else if tag.starts_with("</collation ") || tag == "</collation" {
+                current = None;
+            } else if tag.starts_with("<alias") {
+                panic!("{path} has an alias");
+            }
+        }
+        out
+    }
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let [data, languages, out] = arguments.as_slice() else { panic!("make DATA LANGUAGES OUT") };
+    let languages = std::fs::read_to_string(languages).expect("LANGUAGES can be read");
+    let languages: Vec<&str> = languages.split_whitespace().collect();
+    std::fs::create_dir_all(out).expect("OUT can be made");
+    let folder = format!("{data}/common/collation");
+    let root = Root::read(&format!("{data}/common/uca/FractionalUCA.txt"));
+
+    let mut files: BTreeMap<String, Collations> = BTreeMap::new();
+    for entry in std::fs::read_dir(&folder).expect("the folder of collations") {
+        let name = entry.expect("a file").file_name().into_string().expect("a name");
+        let locale = name.strip_suffix(".xml").unwrap_or_else(|| panic!("the file {name}"));
+        files.insert(locale.to_string(), Collations::read(&format!("{folder}/{name}")));
+    }
+    let import = |name: &str| -> Vec<Rule> {
+        let (locale, wanted) = name.split_once("-u-co-").unwrap_or((name, "standard"));
+        let locale = if locale == "und" { "root" } else { locale };
+        let found = files.get(&locale.replace('-', "_")).unwrap_or_else(|| panic!("no file for the import of {name}"));
+        let text = found.rules.iter().find(|entry| entry.0 == wanted || kind(entry.0) == Some(wanted));
+        rules::read(text.unwrap_or_else(|| panic!("nothing to import for {name}")).1)
+    };
+
+    let write = |name: &str, bytes: &[u8]| {
+        std::fs::write(format!("{out}/{name}"), bytes).expect("OUT can be written");
+        println!("{name}\t{}", bytes.len());
+    };
+    write("root", &pack::write(&root, None));
+    for (locale, found) in &files {
+        let language = locale.split('_').next().unwrap();
+        // The order for programs has the texts of no language.
+        if locale != "root" && !languages.contains(&language) || locale == "en_US_POSIX" {
+            continue;
+        }
+        let default = found.default.as_deref().unwrap_or("standard");
+        for (name, text) in &found.rules {
+            let Some(kind) = kind(name) else { continue };
+            let mut tailoring = Tailoring::new(&root);
+            tailoring.follow(&rules::read(text), &import);
+            let locale = if locale == "root" { "und".to_string() } else { locale.replace('_', "-") };
+            let file = if name == default { locale } else { format!("{locale}-{kind}") };
+            write(&file, &pack::write(&root, Some(&tailoring.finish())));
+        }
+        if !found.rules.contains_key(default) && found.default.is_some() && locale != "root" {
+            println!("{}\tsorts by {default}", locale.replace('_', "-"));
+        }
+    }
+    eprintln!("the root's order is that of Unicode {}", root.version);
+}

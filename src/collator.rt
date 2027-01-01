@@ -8,6 +8,9 @@ use std::cmp::Ordering;
 use crate::order::{Element, MOST_ELEMENTS, Order};
 use crate::text::{Orders, Reader};
 
+/// The base weight of U+FFFE, which stands below all others to keep fields of a text apart, and is never ignored.
+const SEPARATOR: u32 = 0x0200_0000;
+
 /// Which differences between texts count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Strength {
@@ -256,7 +259,7 @@ impl<'a> Side<'a> {
         let mut element = element;
         if self.collator.ignores_punctuation {
             if element.primary != 0 {
-                self.is_ignoring = element.primary <= self.collator.last_variable;
+                self.is_ignoring = element.primary > SEPARATOR && element.primary <= self.collator.last_variable;
             }
             if self.is_ignoring {
                 return;

@@ -23,10 +23,10 @@
 //! |---|---|
 //! | 1 | One element: 6 bits that name its tertiary weight, and the highest 24 of its primary. The secondary is the common one |
 //! | 0 | The place of a list: how many elements, and each in two numbers, the primary weight, and the secondary and tertiary of 16 bits |
-//! | 2 | The place of a record: the place of the list, the value of a digit and 1, or 0, how many sequences begin or end with the character, and these |
+//! | 2 | The place of a record: the place of the list, the value of a digit and 1, or 0, how many sequences the character is in, and these |
 //!
-//! A sequence is: 1 if its characters stand before the character and 0 if after, how many they are, each, and the place of its list. The
-//! longest stand first.
+//! A sequence is: how many characters stand before the character, how many after it, each of them, and the place of its list. Those
+//! with the most before it stand first, and among these the longest.
 
 use crate::error::OrderError;
 

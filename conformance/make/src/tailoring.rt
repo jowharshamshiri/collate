@@ -1,0 +1,273 @@
+// Copyright 2027 The collate contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a language changes in the root's order, from its rules.
+
+use crate::places::{Element, Place, Places};
+use crate::root::{FIRST_HAN, Key, Root, Weights, implicit};
+use crate::rules::{At, Rule, set};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The settings of an order, as its file has them.
+pub const BACKWARDS: u32 = 1;
+pub const UPPER_FIRST: u32 = 2;
+pub const LOWER_FIRST: u32 = 4;
+pub const IGNORES_PUNCTUATION: u32 = 8;
+
+/// What a language has otherwise than the root, with weights.
+pub struct Changes {
+    pub entries: BTreeMap<Key, Vec<Weights>>,
+    /// The characters that begin no sequence of the root.
+    pub suppressed: BTreeSet<char>,
+    pub settings: u32,
+    /// The scripts that stand first, and those that stand last after `others`.
+    pub scripts: Vec<String>,
+}
+
+pub struct Tailoring<'a> {
+    root: &'a Root,
+    places: Places,
+    own: BTreeMap<Key, Vec<Element>>,
+    suppressed: BTreeSet<char>,
+    settings: u32,
+    scripts: Vec<String>,
+    /// The elements after which the next relation stands.
+    current: Vec<Element>,
+}
+
+/// The canonical decomposition of a text, its marks in order.
+pub fn decomposed(text: &str) -> Vec<char> {
+    let mut out: Vec<char> = Vec::new();
+    for c in text.chars() {
+        for &part in unicoil::canonical_decomposition(c).as_slice() {
+            let class = unicoil::combining_class(part);
+            let mut at = out.len();
+            while class != 0 && at > 0 && unicoil::combining_class(out[at - 1]) > class {
+                at -= 1;
+            }
+            out.insert(at, part);
+        }
+    }
+    out
+}
+
+impl<'a> Tailoring<'a> {
+    pub fn new(root: &'a Root) -> Tailoring<'a> {
+        let mut weights: [Vec<u32>; 3] = [vec![FIRST_HAN], Vec::new(), Vec::new()];
+        weights[0].extend(root.groups.iter().map(|group| group.0));
+        for list in root.entries.values() {
+            for element in list {
+                weights[0].push(element.primary);
+                weights[1].push(element.secondary as u32);
+                weights[2].push(element.tertiary as u32);
+            }
+        }
+        let [primaries, secondaries, tertiaries] = weights;
+        let accents = root.entries.values().flatten().filter(|element| element.primary == 0 && element.secondary != 0);
+        let first_accent = accents.map(|element| element.secondary as u32).min().expect("an accent");
+        Tailoring {
+            root,
+            places: Places::new(primaries, secondaries, tertiaries, first_accent),
+            own: BTreeMap::new(),
+            suppressed: BTreeSet::new(),
+            settings: 0,
+            scripts: Vec::new(),
+            current: Vec::new(),
+        }
+    }
+
+    /// Follows rules. `import` gives those of another collation by its name.
+    pub fn follow(&mut self, rules: &[Rule], import: &dyn Fn(&str) -> Vec<Rule>) {
+        for rule in rules {
+            match rule {
+                Rule::Setting(words) => self.set(words, import),
+                Rule::Reset { before, at } => self.reset(*before, at),
+                Rule::Relation { strength, prefix, text, extension } => self.relate(*strength, prefix, text, extension),
+            }
+        }
+    }
+
+    fn set(&mut self, words: &[String], import: &dyn Fn(&str) -> Vec<Rule>) {
+        let names: Vec<&str> = words.iter().map(|word| word.as_str()).collect();
+        match names.as_slice() {
+            ["import", name] => {
+                let rules = import(name);
+                self.follow(&rules, import);
+            }
+            ["backwards", "2"] => self.settings |= BACKWARDS,
+            ["caseFirst", "upper"] => self.settings = self.settings & !LOWER_FIRST | UPPER_FIRST,
+            ["caseFirst", "lower"] => self.settings = self.settings & !UPPER_FIRST | LOWER_FIRST,
+            ["caseFirst", "off"] => self.settings &= !(UPPER_FIRST | LOWER_FIRST),
+            ["alternate", "shifted"] => self.settings |= IGNORES_PUNCTUATION,
+            // Texts are always taken apart, forms always count, and the third is no change of the order.
+            ["normalization", "on"] | ["strength", "3"] => {}
+            ["optimize", ..] => {}
+            ["suppressContractions", ..] => {
+                let found = set(&words[1..]);
+                self.own.retain(|key, _| !found.contains(&key.text[0]) || key.before.is_empty() && key.text.len() == 1);
+                self.suppressed.extend(found);
+            }
+            ["reorder", ..] => self.scripts = words[1..].to_vec(),
+            _ => panic!("the setting {words:?}"),
+        }
+    }
+
+    /// The elements of a text that is taken apart, as the order is up to now.
+    fn elements(&self, text: &[char]) -> Vec<Element> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < text.len() {
+            let (list, length) = self.longest(text, at);
+            out.extend(list);
+            at += length;
+        }
+        out
+    }
+
+    fn longest(&self, text: &[char], at: usize) -> (Vec<Element>, usize) {
+        for behind in (0..=at.min(4)).rev() {
+            for length in (1..=(text.len() - at).min(8)).rev() {
+                let key = Key { before: text[at - behind..at].to_vec(), text: text[at..at + length].to_vec() };
+                if let Some(list) = self.own.get(&key) {
+                    return (list.clone(), length);
+                }
+                let is_single = behind == 0 && length == 1;
+                if is_single || !self.suppressed.contains(&text[at]) {
+                    if let Some(list) = self.root.entries.get(&key) {
+                        return (list.iter().map(|&weights| Element::of(weights)).collect(), length);
+                    }
+                }
+            }
+        }
+        let primary = implicit(&self.root.han, text[at]);
+        (vec![Element::of(Weights { primary, secondary: crate::root::COMMON, tertiary: crate::root::COMMON, case: 0 })], 1)
+    }
+
+    /// Drops the last elements that are weaker than a strength, and gives the one before them.
+    fn last(&mut self, strength: u8) -> Element {
+        while self.current.last().is_some_and(|element| element.strength() > strength) {
+            self.current.pop();
+        }
+        if self.current.is_empty() {
+            self.current.push(Element::of(Weights { primary: 0, secondary: 0, tertiary: 0, case: 0 }));
+        }
+        *self.current.last().unwrap()
+    }
+
+    fn reset(&mut self, before: Option<u8>, at: &At) {
+        self.current = match at {
+            At::Text(text) => self.elements(&decomposed(text)),
+            At::Position(name) => vec![self.position(name)],
+        };
+        let Some(strength) = before else { return };
+        assert!((1..=3).contains(&strength), "before {strength}");
+        let element = self.last(strength);
+        assert!(element.strength() <= strength && element.strength() < 4, "nothing stands before {at:?}");
+        *self.current.last_mut().unwrap() = self.places.before(&element, strength);
+    }
+
+    fn position(&self, name: &str) -> Element {
+        let none = Weights { primary: 0, secondary: 0, tertiary: 0, case: 0 };
+        let elements = || self.root.entries.values().flatten();
+        let weights = match name {
+            "last tertiary ignorable" => none,
+            "last secondary ignorable" => {
+                let last = elements().filter(|element| element.primary == 0 && element.secondary == 0).map(|element| element.tertiary).max();
+                Weights { tertiary: last.unwrap_or(0), ..none }
+            }
+            "first primary ignorable" | "last primary ignorable" => {
+                let marks = elements().filter(|element| element.primary == 0 && element.secondary != 0);
+                let pairs = marks.map(|element| (element.secondary, element.tertiary));
+                let (secondary, tertiary) = if name.starts_with("first") { pairs.min() } else { pairs.max() }.expect("an accent");
+                Weights { secondary, tertiary, ..none }
+            }
+            // Behind all that the root lists, where Han characters begin.
+            "last regular" => {
+                let group = self.root.groups.iter().find(|group| group.1 == "HAN").expect("the group of Han characters");
+                Weights { primary: group.0, secondary: crate::root::COMMON, tertiary: crate::root::COMMON, case: 0 }
+            }
+            _ => panic!("the position {name}"),
+        };
+        Element::of(weights)
+    }
+
+    fn relate(&mut self, strength: u8, prefix: &str, text: &str, extension: &str) {
+        let key = Key { before: decomposed(prefix), text: decomposed(text) };
+        // A fourth strength does not count, nor does a fifth.
+        if strength <= 3 {
+            let element = self.last(strength);
+            assert!(strength > 1 || element.primary != Place::Root(0), "{text} would be a letter among accents");
+            *self.current.last_mut().unwrap() = self.places.put(&element, strength);
+        }
+        self.set_cases(&key.text);
+        let mut list = self.current.clone();
+        if !extension.is_empty() {
+            list.extend(self.elements(&decomposed(extension)));
+        }
+        // Elements that say nothing are left out.
+        list.retain(|element| element.strength() < 4);
+        self.own.insert(key, list);
+    }
+
+    /// Each new letter has the case that the root gives the characters, the last that of all which are left: mixed if they differ.
+    fn set_cases(&mut self, text: &[char]) {
+        let count = self.current.iter().filter(|element| element.strength() == 1).count();
+        let mut cases: Vec<u16> = Vec::new();
+        let mut seen = 0;
+        let mut at = 0;
+        while at < text.len() {
+            let mut length = (text.len() - at).min(8);
+            while length > 1 && !self.root.entries.contains_key(&Key { before: Vec::new(), text: text[at..at + length].to_vec() }) {
+                length -= 1;
+            }
+            let found = self.root.entries.get(&Key { before: Vec::new(), text: text[at..at + length].to_vec() });
+            let list: Vec<u16> = match found {
+                Some(list) => list.iter().filter(|weights| weights.primary != 0).map(|weights| weights.case).collect(),
+                None => vec![0],
+            };
+            for case in list {
+                seen += 1;
+                if seen <= count {
+                    cases.push(case);
+                } else if let Some(last) = cases.last_mut() {
+                    if *last != case {
+                        *last = 1;
+                    }
+                }
+            }
+            at += length;
+        }
+        let mut cases = cases.into_iter();
+        for element in &mut self.current {
+            element.case = match element.strength() {
+                1 => cases.next().unwrap_or(0),
+                // A form without a letter or an accent counts as a capital, so that it stands behind those that have one.
+                3 => 2,
+                _ => 0,
+            };
+        }
+    }
+
+    /// Turns places into weights.
+    pub fn finish(self) -> Changes {
+        let weights = self.places.weights();
+        let of = |place: Place| match place {
+            Place::Root(weight) => weight,
+            Place::New(number) => weights[&number],
+        };
+        let mut entries = BTreeMap::new();
+        for (key, list) in &self.own {
+            let list: Vec<Weights> = list
+                .iter()
+                .map(|element| Weights {
+                    primary: of(element.primary),
+                    secondary: of(element.secondary) as u16,
+                    tertiary: of(element.tertiary) as u16,
+                    case: element.case,
+                })
+                .collect();
+            entries.insert(key.clone(), list);
+        }
+        Changes { entries, suppressed: self.suppressed, settings: self.settings, scripts: self.scripts }
+    }
+}
